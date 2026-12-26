@@ -2114,7 +2114,8 @@
   });
 
   // ---------- PAGE: HISTORY ----------
-  // Only past, completed weeks — "last week" is the most recent column.
+  // Only past, completed weeks — "last week" is the most recent column — and
+  // none before FIRST_PLANNER_WEEK (older entries stay stored, just unlisted).
   // High/low/avg are computed across every applicable week since the
   // activity was created, not just the columns currently in view.
   function weekTotalMinutes(activityId, weekMondayStr){
@@ -2238,7 +2239,8 @@
     }
 
     const earliestEntryDate = allEntries.reduce((min, e) => e.date < min ? e.date : min, allEntries[0].date);
-    const earliestMondayStr = dateToStr(mondayOfDateStr(earliestEntryDate));
+    const entryMondayStr = dateToStr(mondayOfDateStr(earliestEntryDate));
+    const earliestMondayStr = entryMondayStr < FIRST_PLANNER_WEEK ? FIRST_PLANNER_WEEK : entryMondayStr;
 
     if(earliestMondayStr > lastWeekStr){
       goalsBlockEl.hidden = true; activitiesTitleEl.hidden = true;
