@@ -421,7 +421,12 @@
         const moved = [...listEl.children].map(el => el.dataset.id).filter(Boolean);
         const ids = toFullOrder ? toFullOrder(moved) : moved;
         const batch = db.batch();
-        ids.forEach((id, idx) => batch.update(colFn(currentUid).doc(id), { sortOrder: idx }));
+        ids.forEach((id, idx) => {
+          batch.update(colFn(currentUid).doc(id), { sortOrder: idx });
+          if(colFn !== goalsCol) return;
+          const g = goals.find(x => x.id === id);
+          if(g && g.sortOrder !== idx) recordGoalVersion(batch, id, goalDef({ ...g, sortOrder: idx }), g);
+        });
         try{ await batch.commit(); }
         catch(err){ console.error('save reorder failed', err); alert('Could not save the new order — see console.'); }
         if(renderAfterDrag){ renderAfterDrag = false; renderAllOrdered(); }
@@ -657,6 +662,123 @@
     return `${fmtDuration(goal.targetMinutes)}/week`;
   }
 
+  // ---------- goal history: how each goal was on each past day ----------
+  // users/{uid}/goalHistory/{goalId}:
+  //   { startDate, versions: { 'YYYY-MM-DD': def, ... } }
+  // where def is { name, type, targetMinutes, workingDays, activityIds,
+  // sortOrder } or { deleted: true }. A version is saved under the date of the
+  // change, in the same batch as the change (add, edit, reorder, delete). A
+  // past day uses the latest version dated on or before it, so nothing has to
+  // run at midnight: it doesn't matter when the app is next opened. Past days
+  // are never rewritten. Tracked time and vacations are still read live, so
+  // corrections to them count.
+  function goalHistoryCol(uid){ return db.collection('users').doc(uid).collection('goalHistory'); }
+
+  let goalHistory = {};
+  let unsubscribeGoalHistory = null;
+  let goalsFromServer = false;
+  let goalHistoryFromServer = false;
+
+  function goalDef(g){
+    return {
+      name: g.name, type: g.type, targetMinutes: g.targetMinutes,
+      workingDays: g.workingDays || [], activityIds: g.activityIds || [],
+      sortOrder: g.sortOrder ?? 0,
+    };
+  }
+  function sameDef(a, b){
+    if(!a || !b) return false;
+    if(a.deleted || b.deleted) return !!(a.deleted && b.deleted);
+    const norm = d => stableJson({ ...d, workingDays: [...d.workingDays].sort(), activityIds: [...d.activityIds].sort() });
+    return norm(a) === norm(b);
+  }
+
+  // The version in force on a date (the earliest one for dates before it).
+  function versionOn(history, date){
+    const dates = Object.keys(history.versions || {}).sort();
+    if(!dates.length) return null;
+    let pick = dates[0];
+    for(const d of dates){ if(d <= date) pick = d; else break; }
+    return history.versions[pick];
+  }
+  function latestVersion(history){ return versionOn(history, '9999-12-31'); }
+
+  // A goal's definition on a day, or null if it had been deleted by then.
+  // Today and later follow the goal as it is now; past days follow history.
+  function goalDefOn(goalId, date){
+    const history = goalHistory[goalId];
+    if(date < periodBounds.today && history){
+      const v = versionOn(history, date);
+      return v && !v.deleted ? v : null;
+    }
+    const live = goals.find(g => g.id === goalId);
+    return live ? goalDef(live) : null;
+  }
+
+  // Adds a goal change to `batch` under today's date. `previous` is the goal
+  // as it was before the change (absent for a new goal).
+  function recordGoalVersion(batch, goalId, version, previous){
+    const today = todayDateStr();
+    const data = { versions: { [today]: version }, startDate: today };
+    if(previous){
+      const start = goalStartDate(previous);
+      data.startDate = start;
+      // No history yet for this goal: keep how it was until today, too.
+      if(goalHistoryFromServer && !goalHistory[goalId] && start < today) data.versions[start] = goalDef(previous);
+    }
+    batch.set(goalHistoryCol(currentUid).doc(goalId), data, { merge: true });
+  }
+
+  // Safety net: gives a goal that has no history its first version (from the
+  // day it was created), and picks up a change made by a device still running
+  // an older version of the app. A transaction reads both docs from the
+  // server, so a half-loaded screen can never overwrite newer history.
+  const historySyncing = new Set();
+  function syncGoalHistory(){
+    if(!currentUid || !goalsFromServer || !goalHistoryFromServer) return;
+    const uid = currentUid;
+    new Set([...goals.map(g => g.id), ...Object.keys(goalHistory)]).forEach(id => {
+      const goal = goals.find(g => g.id === id);
+      const latest = goalHistory[id] && latestVersion(goalHistory[id]);
+      const inStep = goal ? sameDef(latest, goalDef(goal)) : !!(latest && latest.deleted);
+      if(inStep || historySyncing.has(id)) return;
+      historySyncing.add(id);
+      db.runTransaction(async tx => {
+        const goalRef = goalsCol(uid).doc(id), historyRef = goalHistoryCol(uid).doc(id);
+        const [goalSnap, historySnap] = await Promise.all([tx.get(goalRef), tx.get(historyRef)]);
+        const today = todayDateStr();
+        const saved = historySnap.exists ? latestVersion(historySnap.data()) : null;
+        if(goalSnap.exists){
+          const def = goalDef(goalSnap.data());
+          const start = goalStartDate(goalSnap.data());
+          if(!historySnap.exists) tx.set(historyRef, { startDate: start, versions: { [start]: def } });
+          else if(!sameDef(saved, def)) tx.update(historyRef, { [`versions.${today}`]: def });
+        } else if(saved && !saved.deleted){
+          tx.update(historyRef, { [`versions.${today}`]: { deleted: true } });
+        }
+      })
+        .catch(err => console.error('goal history sync failed', err))
+        .finally(() => historySyncing.delete(id));
+    });
+  }
+
+  function startGoalHistoryListener(uid){
+    if(unsubscribeGoalHistory) unsubscribeGoalHistory();
+    unsubscribeGoalHistory = goalHistoryCol(uid).onSnapshot({ includeMetadataChanges: true },
+      snap => {
+        goalHistory = Object.fromEntries(snap.docs.map(d => [d.id, d.data()]));
+        if(!snap.metadata.fromCache) goalHistoryFromServer = true;
+        syncGoalHistory();
+        renderHomeGoals();
+        if(currentPage === 'history') renderHistoryPage();
+      },
+      err => {
+        console.error('goal history listener failed', err);
+        showConnectionError('Firestore connection failed — see console.');
+      }
+    );
+  }
+
   // Scores one goal for one Monday–Sunday week. weekMondayStr is the week's
   // Monday as YYYY-MM-DD. Each day's time comes from entries whose `date` is
   // that day (a timed entry is dated the day it started). The weekly total
@@ -672,35 +794,43 @@
   //  - weekly goal: skipped only when all 7 days are covered. Otherwise the
   //    target is unchanged, unless a covering vacation has scalePartialWeeks,
   //    in which case it shrinks by (days off / 7).
+  //
+  // Past days use the goal as it was that day (see goal history): a daily
+  // goal's weekly target is the sum of each day's own target, and a weekly
+  // goal's target is the one in force at the end of the week.
   function scoreGoalForWeek(goal, weekMondayStr, entries, vacs = vacations){
     const monday = new Date(weekMondayStr + 'T00:00:00');
-    const ids = new Set(goal.activityIds || []);
-    const working = new Set(goalWorkingDays(goal));
     const days = DAY_KEYS.map((dayKey, i) => {
       const d = new Date(monday); d.setDate(monday.getDate() + i);
       const date = dateToStr(d);
+      const def = goalDefOn(goal.id, date);   // null once deleted
+      const ids = new Set(def ? def.activityIds : []);
+      const target = def ? def.targetMinutes : 0;
       const minutes = entries
         .filter(e => e.date === date && ids.has(e.activityId))
         .reduce((sum, e) => sum + e.durationMinutes, 0);
       const covering = vacs.filter(v => (v.goalIds || []).includes(goal.id) && date >= v.startDate && date <= v.endDate);
       const onVacation = covering.length > 0;
       const scaledOff = covering.some(v => v.scalePartialWeeks);
-      const isWorking = goal.type === 'daily' && working.has(dayKey);
+      const isWorking = !!def && def.type === 'daily' && def.workingDays.includes(dayKey);
       const scored = isWorking && !onVacation;
-      return { dayKey, date, minutes, isWorking, onVacation, scaledOff, scored, hit: scored ? minutes >= goal.targetMinutes : null };
+      return { dayKey, date, def, target, minutes, isWorking, onVacation, scaledOff, scored, hit: scored ? minutes >= target : null };
     });
+    const lastDay = [...days].reverse().find(d => d.def);
+    const { type, targetMinutes: fullTarget } = lastDay ? lastDay.def : goalDef(goal);
     const weeklyMinutes = days.reduce((sum, d) => sum + d.minutes, 0);
     const scoredDays = days.filter(d => d.scored);
     let weeklyTarget, skipped;
-    if(goal.type === 'daily'){
-      weeklyTarget = goal.targetMinutes * scoredDays.length;
+    if(type === 'daily'){
+      weeklyTarget = scoredDays.reduce((sum, d) => sum + d.target, 0);
       skipped = scoredDays.length === 0;
     } else {
       skipped = days.every(d => d.onVacation);
       const scaledOffDays = days.filter(d => d.scaledOff).length;
-      weeklyTarget = skipped ? 0 : Math.round(goal.targetMinutes * (7 - scaledOffDays) / 7);
+      weeklyTarget = skipped ? 0 : Math.round(fullTarget * (7 - scaledOffDays) / 7);
     }
     return {
+      type, fullTarget,
       days, weeklyMinutes, weeklyTarget, skipped,
       weeklyHit: skipped ? null : weeklyMinutes >= weeklyTarget,
       workingDayCount: scoredDays.length,
@@ -757,7 +887,7 @@
     const off = r.days.filter(d => d.onVacation).map(d => d.dayKey);
     if(!off.length) return '';
     let text = off.length === 7 ? 'Vacation all week' : `Vacation: ${fmtDayRanges(off)}`;
-    if(g.type !== 'daily' && !r.skipped && r.weeklyTarget !== g.targetMinutes){
+    if(r.type !== 'daily' && !r.skipped && r.weeklyTarget !== r.fullTarget){
       text += ` · target reduced to ${fmtDuration(r.weeklyTarget)}`;
     }
     return `<div class="goal-vacation-note">🌴 ${text}</div>`;
@@ -872,9 +1002,11 @@
 
   function startGoalsListener(uid){
     if(unsubscribeGoals) unsubscribeGoals();
-    unsubscribeGoals = goalsCol(uid).orderBy('createdAt').onSnapshot(
+    unsubscribeGoals = goalsCol(uid).orderBy('createdAt').onSnapshot({ includeMetadataChanges: true },
       snap => {
         goals = snap.docs.map(d => ({ id: d.id, ...d.data() }));
+        if(!snap.metadata.fromCache) goalsFromServer = true;
+        syncGoalHistory();
         renderGoalsPage();
         renderHomeGoals();
         renderVacationList();
@@ -976,14 +1108,18 @@
     const saveBtn = document.getElementById('goalSaveBtn');
     saveBtn.disabled = true;
     try{
+      const batch = db.batch();
+      const previous = id ? goals.find(g => g.id === id) : null;
       if(id){
-        await goalsCol(currentUid).doc(id).update(fields);
+        batch.update(goalsCol(currentUid).doc(id), fields);
+        recordGoalVersion(batch, id, goalDef({ ...previous, ...fields }), previous);
       } else {
-        await goalsCol(currentUid).add({
-          ...fields, sortOrder: Date.now(), startDate: todayDateStr(),
-          createdAt: firebase.firestore.FieldValue.serverTimestamp(),
-        });
+        const ref = goalsCol(currentUid).doc();
+        const goal = { ...fields, sortOrder: Date.now(), startDate: todayDateStr() };
+        batch.set(ref, { ...goal, createdAt: firebase.firestore.FieldValue.serverTimestamp() });
+        recordGoalVersion(batch, ref.id, goalDef(goal));
       }
+      await batch.commit();
       closeGoalForm();
     }catch(err){
       console.error('save goal failed', err);
@@ -1004,10 +1140,13 @@
 
   // Deleting a goal removes only the goal; activities and logged time are untouched.
   async function deleteGoal(goal){
-    const ok = confirm(`Delete the goal "${goal.name}"? Your activities and logged time are not affected.`);
+    const ok = confirm(`Delete the goal "${goal.name}"? Your activities and logged time are not affected, and past days keep showing it.`);
     if(!ok) return;
     try{
-      await goalsCol(currentUid).doc(goal.id).delete();
+      const batch = db.batch();
+      batch.delete(goalsCol(currentUid).doc(goal.id));
+      recordGoalVersion(batch, goal.id, { deleted: true }, goal);
+      await batch.commit();
     }catch(err){
       console.error('delete goal failed', err);
       alert('Delete failed — see console.');
@@ -1244,30 +1383,33 @@
     return (goal.activityIds || []).includes(activeTimer.activityId) ? timerActiveMs(activeTimer) : 0;
   }
 
-  // One goal on one day. `day` is that day's row from scoreGoalForWeek. A day
+  // One goal on one day. `def` is the goal as it was (or is) that day. A day
   // is only "not met" once it's over, and a vacation day never is.
-  function plannerGoalHtml(goal, day, today){
-    const ms = day.minutes * 60000 + runningMsForGoal(goal, day.date);
+  function plannerGoalHtml(id, def, date, today){
+    const tracked = periodEntries
+      .filter(e => e.date === date && def.activityIds.includes(e.activityId))
+      .reduce((sum, e) => sum + e.durationMinutes, 0);
+    const onVacation = vacations.some(v => (v.goalIds || []).includes(id) && date >= v.startDate && date <= v.endDate);
+    const ms = tracked * 60000 + runningMsForGoal(def, date);
     const minutes = Math.floor(ms / 60000);   // never shows the target before it's reached
-    const progress = `${fmtDuration(minutes)} / ${fmtDuration(goal.targetMinutes)}`;
-    let state, value = progress, mark = '', markLabel = '';
-    if(day.onVacation){
+    let state, value = `${fmtDuration(minutes)} / ${fmtDuration(def.targetMinutes)}`, mark = '', markLabel = '';
+    if(onVacation){
       state = 'vacation';
       value = minutes ? `${fmtDuration(minutes)} · Vacation` : 'Vacation';
-    } else if(ms >= goal.targetMinutes * 60000){
+    } else if(ms >= def.targetMinutes * 60000){
       state = 'met'; mark = '✓'; markLabel = 'met';
-    } else if(day.date < today){
+    } else if(date < today){
       state = 'missed'; mark = '✗'; markLabel = 'not met';
-    } else if(day.date > today){
+    } else if(date > today){
       state = 'future';
-      if(!minutes) value = fmtDuration(goal.targetMinutes);
+      if(!minutes) value = fmtDuration(def.targetMinutes);
     } else {
       state = 'pending';
     }
-    const canDrag = day.date >= today;
-    return `<li class="wk-goal is-${state}${canDrag ? '' : ' no-handle'}" data-id="${goal.id}">
+    const canDrag = date >= today;
+    return `<li class="wk-goal is-${state}${canDrag ? '' : ' no-handle'}" data-id="${id}">
       ${canDrag ? '<span class="drag-handle" title="Drag to reorder">⠿</span>' : ''}
-      <span class="wk-goal-name">${escapeHtml(goal.name)}</span>
+      <span class="wk-goal-name">${escapeHtml(def.name)}</span>
       <span class="wk-goal-value">${mark ? `<span class="wk-mark" aria-hidden="true">${mark}</span><span class="sr-only">${markLabel}: </span>` : ''}${value}</span>
     </li>`;
   }
@@ -1289,14 +1431,23 @@
     document.getElementById('plannerWeekRange').textContent = fmtWeekRange(periodBounds.weekStart);
     const today = periodBounds.today;
     const monday = new Date(periodBounds.weekStart + 'T00:00:00');
-    const daily = sortedGoals().filter(g => g.type === 'daily')
-      .map(g => ({ g, start: goalStartDate(g), r: scoreGoalForWeek(g, periodBounds.weekStart, periodEntries) }));
+    // Every goal there is or was: a deleted one still shows on its past days.
+    const ids = [...new Set([...goals.map(g => g.id), ...Object.keys(goalHistory)])];
 
     const html = DAY_KEYS.map((dayKey, i) => {
       const d = new Date(monday); d.setDate(monday.getDate() + i);
       const date = dateToStr(d);
-      const rows = daily.filter(x => x.r.days[i].isWorking && date >= x.start)
-        .map(x => plannerGoalHtml(x.g, x.r.days[i], today)).join('');
+      const rows = ids
+        .map(id => {
+          const def = goalDefOn(id, date);
+          if(!def || def.type !== 'daily' || !def.workingDays.includes(dayKey)) return null;
+          const live = goals.find(g => g.id === id);
+          const start = live ? goalStartDate(live) : goalHistory[id].startDate;
+          return date >= start ? { id, def } : null;
+        })
+        .filter(Boolean)
+        .sort((a, b) => a.def.sortOrder - b.def.sortOrder)
+        .map(x => plannerGoalHtml(x.id, x.def, date, today)).join('');
       return `<section class="wk-day${date === today ? ' is-today' : ''}">
         <h3 class="wk-day-head">${DAY_SHORT[dayKey]}, ${MONTHS_SHORT[d.getMonth()]} ${d.getDate()}${date === today ? '<span class="home-plan-today-tag">Today</span>' : ''}</h3>
         <ul class="wk-goals" data-date="${date}">${rows}</ul>
@@ -1660,10 +1811,10 @@
           return;
         }
         const total = `${fmtDuration(r.weeklyMinutes)} / ${fmtDuration(r.weeklyTarget)}`;
-        const offDays = r.days.filter(d => d.onVacation && (g.type !== 'daily' || d.isWorking)).length;
+        const offDays = r.days.filter(d => d.onVacation && (r.type !== 'daily' || d.isWorking)).length;
         const vac = offDays ? `<div class="hist-vac">🌴 ${offDays} off</div>` : '';
         let main, cls;
-        if(g.type === 'daily'){
+        if(r.type === 'daily'){
           main = `${r.daysHit} of ${r.workingDayCount} days`;
           cls = r.daysHit === r.workingDayCount ? 'good' : (r.daysHit === 0 ? 'bad' : 'mid');
         } else {
@@ -1783,7 +1934,7 @@
     const r = scoreGoalForWeek(g, weekMondayStr, weekEntriesFor(weekMondayStr), vacations);
     const rows = r.days.map(d => {
       let status = '', cls = '';
-      if(g.type === 'daily'){
+      if(r.type === 'daily'){
         if(!d.isWorking){ status = 'Day off'; cls = 'is-off'; }
         else if(d.onVacation){ status = 'Vacation'; cls = 'is-vacation'; }
         else if(d.hit){ status = '✓ Hit'; cls = 'is-hit'; }
@@ -1797,8 +1948,8 @@
       foot.push(`${fmtDuration(r.weeklyMinutes)} tracked`);
     } else {
       foot.push(`<strong>Week total:</strong> ${fmtDuration(r.weeklyMinutes)} / ${fmtDuration(r.weeklyTarget)}${r.weeklyHit ? ' ✓' : ''}`);
-      if(g.type === 'daily') foot.push(`${r.daysHit} of ${r.workingDayCount} days hit`);
-      if(g.type !== 'daily' && r.weeklyTarget !== g.targetMinutes) foot.push(`Target reduced from ${fmtDuration(g.targetMinutes)} for days off`);
+      if(r.type === 'daily') foot.push(`${r.daysHit} of ${r.workingDayCount} days hit`);
+      if(r.type !== 'daily' && r.weeklyTarget !== r.fullTarget) foot.push(`Target reduced from ${fmtDuration(r.fullTarget)} for days off`);
     }
     showHistoryDetail(g.name, weekMondayStr, rows, foot);
   }
@@ -2462,6 +2613,7 @@
       startAllEntriesListener(user.uid);
       startTimerListener(user.uid);
       startGoalsListener(user.uid);
+      startGoalHistoryListener(user.uid);
       startVacationsListener(user.uid);
       startSchedulesListener(user.uid);
       startSettingsListener(user.uid);
@@ -2485,6 +2637,9 @@
       activeTimer = null;
       schedules = [];
       goals = [];
+      goalHistory = {};
+      goalsFromServer = false;
+      goalHistoryFromServer = false;
       vacations = [];
       lastPlannerHtml = '';
       currentSettings = {};
@@ -2494,6 +2649,7 @@
       if(unsubscribeAllEntries){ unsubscribeAllEntries(); unsubscribeAllEntries = null; }
       if(unsubscribeTimer){ unsubscribeTimer(); unsubscribeTimer = null; }
       if(unsubscribeGoals){ unsubscribeGoals(); unsubscribeGoals = null; }
+      if(unsubscribeGoalHistory){ unsubscribeGoalHistory(); unsubscribeGoalHistory = null; }
       if(unsubscribeVacations){ unsubscribeVacations(); unsubscribeVacations = null; }
       if(unsubscribeSchedules){ unsubscribeSchedules(); unsubscribeSchedules = null; }
       if(unsubscribeSettings){ unsubscribeSettings(); unsubscribeSettings = null; }
