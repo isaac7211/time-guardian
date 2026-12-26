@@ -1422,15 +1422,457 @@
     return sortedGoals().map(g => moving.has(g.id) ? queue.shift() : g.id);
   }
 
+  // ---------- commitments ----------
+  // users/{uid}/commitments/{id}: things that happen on a day, never timed.
+  //   name, date        first (or only) day
+  //   repeat            true = same weekday every week from `date`
+  //   until             last day the weekly rule applies (null = no end)
+  //   next              the doc that took over after a "this and all future"
+  //                     change, so a later one reaches the whole chain
+  //   skip, names,      "only this one" changes: removed, renamed, or moved
+  //   moved             to another day
+  //   done              which occurrences are checked
+  //   orders            position within a day, from that day forward
+  //   createdMs         default position (new ones go last)
+  // The four per-occurrence maps are keyed by the day the weekly rule puts it
+  // on ("slot"); `orders` by the day it's shown. Past days are never edited
+  // (only checked), and "this and all future" ends the old doc and starts a
+  // new one, so past weeks stay as they were.
+  function commitmentsCol(uid){ return db.collection('users').doc(uid).collection('commitments'); }
+  let commitments = [];
+  let unsubscribeCommitments = null;
+
+  function addDays(dateStr, n){
+    const d = new Date(dateStr + 'T00:00:00'); d.setDate(d.getDate() + n);
+    return dateToStr(d);
+  }
+  function ruleHits(c, date){
+    if(!c.repeat) return date === c.date;
+    return date >= c.date && (!c.until || date <= c.until) && weekdayFromDateStr(date) === weekdayFromDateStr(c.date);
+  }
+  function commitmentOrderOn(c, date){
+    const keys = Object.keys(c.orders || {}).filter(k => k <= date).sort();
+    return keys.length ? c.orders[keys[keys.length - 1]] : (c.createdMs || 0);
+  }
+  function commitmentsOn(date){
+    const out = [];
+    commitments.forEach(c => {
+      const skip = c.skip || {}, moved = c.moved || {};
+      const add = slot => out.push({
+        id: c.id, slot, date,
+        name: (c.names || {})[slot] || c.name,
+        done: !!(c.done || {})[slot],
+        // still coming back after this one?
+        repeats: !!c.repeat && (!c.until || addDays(slot, 7) <= c.until
+          || laterSeries(c).some(n => !n.until || n.until >= n.date)),
+        order: commitmentOrderOn(c, date),
+        createdMs: c.createdMs || 0,
+      });
+      if(ruleHits(c, date) && !skip[date] && !moved[date]) add(date);
+      Object.keys(moved).forEach(slot => { if(moved[slot] === date && !skip[slot]) add(slot); });
+    });
+    return out.sort((a, b) => a.order - b.order || a.createdMs - b.createdMs || a.id.localeCompare(b.id));
+  }
+
+  // Names used before, most recently added first (for quick picking).
+  function savedCommitmentNames(){
+    const seen = new Map();
+    [...commitments].sort((a, b) => (b.createdMs || 0) - (a.createdMs || 0)).forEach(c => {
+      [c.name, ...Object.values(c.names || {})].forEach(n => {
+        const key = n.trim().toLowerCase();
+        if(!seen.has(key)) seen.set(key, n);
+      });
+    });
+    return [...seen.values()];
+  }
+
+  function newCommitment(name, date, repeat){
+    return { name, date, repeat: !!repeat, until: null, next: null, skip: {}, names: {}, moved: {}, done: {}, orders: {}, createdMs: Date.now() };
+  }
+
+  // The doc with nothing from `slot` on. Days that are already over are never
+  // touched, including occurrences moved onto them. `empty` means it no longer
+  // puts anything on the calendar.
+  function cutSeries(c, slot){
+    const until = addDays(slot > periodBounds.today ? slot : periodBounds.today, -1);
+    const moved = {};
+    Object.entries(c.moved || {}).forEach(([k, v]) => { if(k < slot || v < periodBounds.today) moved[k] = v; });
+    const keptUntil = c.until && c.until < until ? c.until : until;
+    return { patch: { until: keptUntil, moved, next: null }, empty: keptUntil < c.date && !Object.keys(moved).length };
+  }
+  function laterSeries(c){
+    const out = [], seen = new Set([c.id]);
+    let next = c.next;
+    while(next && !seen.has(next)){
+      seen.add(next);
+      const n = commitments.find(x => x.id === next);
+      if(!n) break;
+      out.push(n);
+      next = n.next;
+    }
+    return out;
+  }
+  // Removes this occurrence and every later one (including the docs that
+  // took over later). `replacement`, if given, takes their place.
+  function changeAllFuture(batch, c, slot, replacement){
+    const col = commitmentsCol(currentUid);
+    laterSeries(c).forEach(n => {
+      const cut = cutSeries(n, n.date);
+      if(cut.empty) batch.delete(col.doc(n.id));
+      else batch.update(col.doc(n.id), cut.patch);
+    });
+    const cut = cutSeries(c, slot);
+    if(replacement){
+      // Keep "only this one" removals, moves and ticks on later weeks, as
+      // long as they're still on the same weekday.
+      if(weekdayFromDateStr(replacement.date) === weekdayFromDateStr(slot)){
+        [c, ...laterSeries(c)].forEach(src => {
+          ['skip', 'done', 'moved'].forEach(map => {
+            Object.entries(src[map] || {}).forEach(([k, v]) => {
+              if(k >= replacement.date && !(map === 'moved' && v < periodBounds.today)) replacement[map][k] = v;
+            });
+          });
+        });
+      }
+      replacement.createdMs = c.createdMs || replacement.createdMs;
+    }
+    if(cut.empty){
+      // nothing earlier to keep: reuse the doc, so whatever points at it still does
+      if(replacement) batch.set(col.doc(c.id), replacement);
+      else batch.delete(col.doc(c.id));
+    } else if(replacement){
+      const ref = col.doc();
+      batch.set(ref, replacement);
+      batch.update(col.doc(c.id), { ...cut.patch, next: ref.id });
+    } else {
+      batch.update(col.doc(c.id), cut.patch);
+    }
+  }
+
+  // "This and all future ones", chosen on the occurrence at `slot`. Usually
+  // that's simply from `slot` on. But it may have been moved here from a day
+  // that's already over; then it's this one plus the rule from today on.
+  // `edit` is null to delete, or { name, date } (date = null if not moved).
+  function changeThisAndFuture(batch, c, slot, shownDate, edit){
+    let from = slot;
+    while(from < periodBounds.today) from = addDays(from, 7);
+    const ref = commitmentsCol(currentUid).doc(c.id);
+    let replacement = null;
+    if(edit){
+      replacement = newCommitment(edit.name, edit.date || from, true);
+      if(!edit.date && from === slot && shownDate !== slot) replacement.moved[slot] = shownDate;
+    }
+    if(from !== slot && edit && edit.date){
+      const moved = { ...(c.moved || {}) }; delete moved[slot];
+      c = { ...c, moved };
+    }
+    changeAllFuture(batch, c, from, replacement);
+    if(from !== slot){
+      if(!edit) batch.update(ref, { [`skip.${slot}`]: true });
+      else if(!edit.date) batch.update(ref, { [`names.${slot}`]: edit.name });
+    }
+  }
+
+  async function commitBatch(batch){
+    try{ await batch.commit(); }
+    catch(err){
+      console.error('save commitment failed', err);
+      alert('Could not save the commitment — see console.');
+    }
+  }
+
+  // ----- add / edit dialog -----
+  const commitModalEl = document.getElementById('commitModal');
+  const commitFormEl = document.getElementById('commitForm');
+  const commitNameEl = document.getElementById('commitName');
+  const commitDateEl = document.getElementById('commitDate');
+  const commitRepeatEl = document.getElementById('commitRepeat');
+  const commitScopeEl = document.getElementById('commitScope');
+  const commitErrorEl = document.getElementById('commitError');
+  let commitEditing = null;   // { id, slot, date, name, repeats } when editing
+  let commitAddDate = null;
+  let commitPending = null;   // the change awaiting "only this / all future"
+
+  function fmtDayLong(dateStr){
+    const d = new Date(dateStr + 'T00:00:00');
+    return `${WEEKDAYS[d.getDay()]}, ${MONTHS_SHORT[d.getMonth()]} ${d.getDate()}`;
+  }
+  function setCommitError(msg){
+    commitErrorEl.textContent = msg || '';
+    commitErrorEl.hidden = !msg;
+  }
+  function renderSavedNames(){
+    const box = document.getElementById('commitSaved');
+    const typed = commitNameEl.value.trim().toLowerCase();
+    const names = commitEditing ? [] : savedCommitmentNames()
+      .filter(n => n.toLowerCase().includes(typed) && n.toLowerCase() !== typed).slice(0, 12);
+    box.innerHTML = names.map(n => `<button type="button" class="commit-chip">${escapeHtml(n)}</button>`).join('');
+    box.hidden = !names.length;
+  }
+  function openCommitForm(date, occurrence){
+    commitEditing = occurrence || null;
+    commitAddDate = date;
+    commitPending = null;
+    document.getElementById('commitTitle').textContent = occurrence ? 'Edit commitment' : 'Add commitment';
+    document.getElementById('commitSub').textContent = fmtDayLong(date);
+    commitNameEl.value = occurrence ? occurrence.name : '';
+    commitDateEl.value = date;
+    commitDateEl.min = periodBounds.today;
+    document.getElementById('commitDateField').hidden = !occurrence;
+    document.getElementById('commitDelete').hidden = !occurrence;
+    commitRepeatEl.checked = !!(occurrence && occurrence.repeats);
+    commitFormEl.hidden = false;
+    commitScopeEl.hidden = true;
+    setCommitError('');
+    renderSavedNames();
+    commitModalEl.hidden = false;
+    if(!occurrence) commitNameEl.focus();
+  }
+  function closeCommitForm(){
+    commitModalEl.hidden = true;
+    commitEditing = commitPending = commitAddDate = null;
+  }
+  function askCommitScope(text, apply){
+    commitPending = apply;
+    document.getElementById('commitScopeText').textContent = text;
+    commitFormEl.hidden = true;
+    commitScopeEl.hidden = false;
+  }
+  // The doc behind the occurrence being edited, re-read in case another
+  // device changed it while the dialog was open.
+  function editingDoc(){
+    const c = commitments.find(x => x.id === commitEditing.id);
+    if(!c){ closeCommitForm(); alert('That commitment was just deleted on another device.'); }
+    return c;
+  }
+
+  function saveCommitment(){
+    if(!currentUid) return;
+    const name = commitNameEl.value.trim();
+    const date = commitEditing ? commitDateEl.value : commitAddDate;
+    const repeat = commitRepeatEl.checked;
+    if(!name) return setCommitError('Enter a name.');
+    if(!date || date < periodBounds.today) return setCommitError('Choose today or a later day.');
+    const col = commitmentsCol(currentUid);
+    const batch = db.batch();
+
+    if(!commitEditing){
+      batch.set(col.doc(), newCommitment(name, date, repeat));
+      closeCommitForm();
+      return commitBatch(batch);
+    }
+
+    const c = editingDoc();
+    if(!c) return;
+    const { slot } = commitEditing;
+    const oldDate = commitEditing.date, moved = date !== oldDate, renamed = name !== commitEditing.name;
+    const ref = col.doc(c.id);
+    const done = !!(c.done || {})[slot];
+
+    if(!c.repeat){
+      const patch = { name, repeat };
+      if(moved) Object.assign(patch, { date, done: done ? { [date]: true } : {}, orders: {} });
+      batch.update(ref, patch);
+    } else if(commitEditing.repeats){
+      const onlyThis = b => {
+        const patch = {};
+        if(renamed) patch[`names.${slot}`] = name;
+        if(moved) patch[`moved.${slot}`] = date === slot ? firebase.firestore.FieldValue.delete() : date;
+        b.update(ref, patch);
+      };
+      if(!repeat){
+        // Stop repeating: this one stays (with any edits), later ones go.
+        const cut = cutSeries(c, addDays(slot, 1));
+        laterSeries(c).forEach(n => {
+          const later = cutSeries(n, n.date);
+          if(later.empty) batch.delete(col.doc(n.id)); else batch.update(col.doc(n.id), later.patch);
+        });
+        if(date === slot) delete cut.patch.moved[slot]; else cut.patch.moved[slot] = date;
+        const patch = { ...cut.patch };
+        if(renamed) patch.names = { ...(c.names || {}), [slot]: name };
+        batch.update(ref, patch);
+      } else if(moved || renamed){
+        return askCommitScope(`Apply this change to “${commitEditing.name}” on ${fmtDayLong(oldDate)}:`, all => {
+          const b = db.batch();
+          if(all){
+            const current = commitments.find(x => x.id === c.id) || c;
+            changeThisAndFuture(b, current, slot, oldDate, { name, date: moved ? date : null });
+          } else onlyThis(b);
+          return commitBatch(b);
+        });
+      } else return closeCommitForm();
+    } else if(repeat){
+      // the last one of a stopped series starts repeating again, as a new one
+      batch.update(ref, { [`skip.${slot}`]: true });
+      const next = newCommitment(name, date, true);
+      if(done) next.done[date] = true;
+      batch.set(col.doc(), next);
+    } else {
+      const patch = {};
+      if(renamed) patch[`names.${slot}`] = name;
+      if(moved) patch[`moved.${slot}`] = date === slot ? firebase.firestore.FieldValue.delete() : date;
+      if(!Object.keys(patch).length) return closeCommitForm();
+      batch.update(ref, patch);
+    }
+    closeCommitForm();
+    return commitBatch(batch);
+  }
+
+  function deleteCommitment(){
+    if(!currentUid || !commitEditing) return;
+    const c = editingDoc();
+    if(!c) return;
+    const { slot, date, name, repeats } = commitEditing;
+    const ref = commitmentsCol(currentUid).doc(c.id);
+    if(repeats){
+      return askCommitScope(`Delete “${name}” on ${fmtDayLong(date)}:`, all => {
+        const b = db.batch();
+        if(all) changeThisAndFuture(b, commitments.find(x => x.id === c.id) || c, slot, date, null);
+        else b.update(ref, { [`skip.${slot}`]: true });
+        return commitBatch(b);
+      });
+    }
+    if(!confirm(`Delete “${name}” on ${fmtDayLong(date)}?`)) return;
+    const batch = db.batch();
+    if(c.repeat) batch.update(ref, { [`skip.${slot}`]: true });
+    else batch.delete(ref);
+    closeCommitForm();
+    return commitBatch(batch);
+  }
+
+  commitFormEl.addEventListener('submit', e => { e.preventDefault(); saveCommitment(); });
+  commitNameEl.addEventListener('input', renderSavedNames);
+  document.getElementById('commitSaved').addEventListener('click', e => {
+    const chip = e.target.closest('.commit-chip');
+    if(!chip) return;
+    commitNameEl.value = chip.textContent;
+    renderSavedNames();
+  });
+  document.getElementById('commitDelete').addEventListener('click', deleteCommitment);
+  [['commitScopeOne', false], ['commitScopeAll', true]].forEach(([id, all]) => {
+    document.getElementById(id).addEventListener('click', ()=>{
+      const apply = commitPending;
+      closeCommitForm();
+      if(apply && currentUid) apply(all);
+    });
+  });
+  document.getElementById('commitScopeBack').addEventListener('click', ()=>{
+    commitPending = null;
+    commitScopeEl.hidden = true;
+    commitFormEl.hidden = false;
+  });
+  // Same dismissals as the other pop-ups: X, tap outside, Escape.
+  let commitPressOnBackdrop = false;
+  commitModalEl.addEventListener('pointerdown', e => { commitPressOnBackdrop = (e.target === commitModalEl); });
+  commitModalEl.addEventListener('click', e => {
+    if(e.target === commitModalEl && commitPressOnBackdrop) closeCommitForm();
+  });
+  document.getElementById('commitClose').addEventListener('click', closeCommitForm);
+  document.addEventListener('keydown', e => { if(e.key === 'Escape' && !commitModalEl.hidden) closeCommitForm(); });
+
+  // ----- rows on the Planner -----
+  const REPEAT_ICON = '<svg class="wk-repeat" viewBox="0 0 16 16" aria-hidden="true"><path d="M3 8V7a3 3 0 0 1 3-3h7M11 2l2 2-2 2M13 8v1a3 3 0 0 1-3 3H3M5 14l-2-2 2-2" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round"/></svg>';
+
+  // Past days: the checkbox still works, nothing else does.
+  function commitmentRowHtml(o, today){
+    const editable = o.date >= today;
+    const name = escapeHtml(o.name);
+    const repeat = o.repeats ? `${REPEAT_ICON}<span class="sr-only">, repeats weekly</span>` : '';
+    return `<li class="wk-commit${o.done ? ' is-done' : ''}" data-id="${o.id}" data-slot="${o.slot}">
+      ${editable ? '<span class="drag-handle" title="Drag to reorder">⠿</span>' : ''}
+      <input type="checkbox" class="wk-check" aria-label="Done: ${name}"${o.done ? ' checked' : ''}>
+      ${editable
+        ? `<button type="button" class="wk-commit-name">${name}${repeat}</button>`
+        : `<span class="wk-commit-name">${name}${repeat}</span>`}
+    </li>`;
+  }
+
+  function initCommitmentSortable(date, listEl){
+    if(typeof Sortable === 'undefined' || !listEl.children.length) return;
+    sortables[`planner:c:${date}`] = new Sortable(listEl, {
+      handle: '.drag-handle',
+      animation: 150,
+      onStart: ()=>{ dragActive = true; },
+      onEnd: evt => {
+        dragActive = false;
+        lastPlannerHtml = '';
+        if(currentUid && evt.oldIndex !== evt.newIndex){
+          const batch = db.batch();
+          [...listEl.children].forEach((li, idx) => {
+            batch.update(commitmentsCol(currentUid).doc(li.dataset.id), { [`orders.${date}`]: idx });
+          });
+          commitBatch(batch);
+        }
+        if(renderAfterDrag){ renderAfterDrag = false; renderAllOrdered(); }
+        else renderPlanner();
+      },
+    });
+  }
+
+  const plannerWeekEl = document.getElementById('plannerWeek');
+  plannerWeekEl.addEventListener('click', e => {
+    const add = e.target.closest('.wk-add');
+    if(add) return openCommitForm(add.dataset.date);
+    const name = e.target.closest('button.wk-commit-name');
+    if(!name) return;
+    const li = name.closest('.wk-commit');
+    const date = li.parentElement.dataset.date;
+    const o = commitmentsOn(date).find(x => x.id === li.dataset.id && x.slot === li.dataset.slot);
+    if(o) openCommitForm(date, o);
+  });
+  plannerWeekEl.addEventListener('change', async e => {
+    const box = e.target.closest('.wk-check');
+    if(!box || !currentUid) return;
+    const li = box.closest('.wk-commit');
+    lastPlannerHtml = '';
+    try{
+      await commitmentsCol(currentUid).doc(li.dataset.id).update({
+        [`done.${li.dataset.slot}`]: box.checked ? true : firebase.firestore.FieldValue.delete(),
+      });
+    }catch(err){
+      console.error('check commitment failed', err);
+      alert('Could not save the checkbox — see console.');
+      renderPlanner();
+    }
+  });
+
+  function startCommitmentsListener(uid){
+    if(unsubscribeCommitments) unsubscribeCommitments();
+    unsubscribeCommitments = commitmentsCol(uid).onSnapshot(
+      snap => {
+        commitments = snap.docs.map(d => ({ id: d.id, ...d.data() }));
+        renderPlanner();
+      },
+      err => console.error('commitments listener failed', err)
+    );
+  }
+
+  // ----- which week is showing -----
+  let plannerWeekStart = null;   // null = the current week
+  function shownWeekStart(){
+    return plannerWeekStart && plannerWeekStart > periodBounds.weekStart ? plannerWeekStart : periodBounds.weekStart;
+  }
+  function showWeek(weekStart){
+    plannerWeekStart = weekStart && weekStart > periodBounds.weekStart ? weekStart : null;
+    renderPlanner();
+  }
+  document.getElementById('wkPrev').addEventListener('click', ()=> showWeek(addDays(shownWeekStart(), -7)));
+  document.getElementById('wkNext').addEventListener('click', ()=> showWeek(addDays(shownWeekStart(), 7)));
+  document.getElementById('wkThis').addEventListener('click', ()=> showWeek(null));
+
   // Re-rendered every second while a timer runs, so the DOM is only touched
   // when something visible actually changed.
   let lastPlannerHtml = '';
   function renderPlanner(){
     if(deferIfDragging()) return;
     const weekEl = document.getElementById('plannerWeek');
-    document.getElementById('plannerWeekRange').textContent = fmtWeekRange(periodBounds.weekStart);
+    const weekStart = shownWeekStart();
+    const isThisWeek = weekStart === periodBounds.weekStart;
+    document.getElementById('plannerWeekRange').textContent = fmtWeekRange(weekStart);
+    document.getElementById('wkPrev').disabled = isThisWeek;
+    document.getElementById('wkThis').hidden = isThisWeek;
     const today = periodBounds.today;
-    const monday = new Date(periodBounds.weekStart + 'T00:00:00');
+    const monday = new Date(weekStart + 'T00:00:00');
     // Every goal there is or was: a deleted one still shows on its past days.
     const ids = [...new Set([...goals.map(g => g.id), ...Object.keys(goalHistory)])];
 
@@ -1451,6 +1893,8 @@
       return `<section class="wk-day${date === today ? ' is-today' : ''}">
         <h3 class="wk-day-head">${DAY_SHORT[dayKey]}, ${MONTHS_SHORT[d.getMonth()]} ${d.getDate()}${date === today ? '<span class="home-plan-today-tag">Today</span>' : ''}</h3>
         <ul class="wk-goals" data-date="${date}">${rows}</ul>
+        <ul class="wk-commits" data-date="${date}" aria-label="Commitments">${commitmentsOn(date).map(o => commitmentRowHtml(o, today)).join('')}</ul>
+        ${date >= today ? `<button type="button" class="wk-add" data-date="${date}" aria-label="Add commitment on ${fmtDayLong(date)}">+ Add</button>` : ''}
       </section>`;
     }).join('');
 
@@ -1460,6 +1904,10 @@
     weekEl.innerHTML = html;
     weekEl.querySelectorAll('.wk-goals').forEach(ul => {
       if(ul.dataset.date >= today) initSortable(`planner:${ul.dataset.date}`, ul, goalsCol, mergeGoalOrder);
+    });
+    // Separate lists, so commitments and goals can't be dragged into each other.
+    weekEl.querySelectorAll('.wk-commits').forEach(ul => {
+      if(ul.dataset.date >= today) initCommitmentSortable(ul.dataset.date, ul);
     });
   }
 
@@ -2554,7 +3002,7 @@
     } else if(page === 'history'){
       renderHistoryPage();
     } else if(page === 'planner'){
-      renderPlanner();
+      showWeek(null);   // always opens on the current week
     }
   }
 
@@ -2617,6 +3065,7 @@
       startVacationsListener(user.uid);
       startSchedulesListener(user.uid);
       startSettingsListener(user.uid);
+      startCommitmentsListener(user.uid);
       periodRolloverIntervalHandle = setInterval(checkForPeriodRollover, 60 * 1000);
 
       (async ()=>{
@@ -2641,6 +3090,8 @@
       goalsFromServer = false;
       goalHistoryFromServer = false;
       vacations = [];
+      commitments = [];
+      plannerWeekStart = null;
       lastPlannerHtml = '';
       currentSettings = {};
       if(unsubscribeActivities){ unsubscribeActivities(); unsubscribeActivities = null; }
@@ -2653,6 +3104,7 @@
       if(unsubscribeVacations){ unsubscribeVacations(); unsubscribeVacations = null; }
       if(unsubscribeSchedules){ unsubscribeSchedules(); unsubscribeSchedules = null; }
       if(unsubscribeSettings){ unsubscribeSettings(); unsubscribeSettings = null; }
+      if(unsubscribeCommitments){ unsubscribeCommitments(); unsubscribeCommitments = null; }
       if(timerTickHandle){ clearInterval(timerTickHandle); timerTickHandle = null; }
       if(timerPollHandle){ clearInterval(timerPollHandle); timerPollHandle = null; }
       if(periodRolloverIntervalHandle){ clearInterval(periodRolloverIntervalHandle); periodRolloverIntervalHandle = null; }
@@ -2663,6 +3115,7 @@
       hideToast();
       closeStopModal();
       closeHistoryDetail();
+      closeCommitForm();
       releaseKeepAwake();
       document.getElementById('appShell').hidden = true;
       document.getElementById('screen-signin').hidden = false;

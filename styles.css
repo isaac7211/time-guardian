@@ -791,7 +791,9 @@ header{
 .home-plan-day.is-past .plan-day-total{ color: var(--text); }
 
 /* PLANNER: THE WEEK */
-.wk-range{ font-size: 16px; font-weight:600; color: var(--text-dim); margin: 2px 0 14px; }
+.wk-nav{ display:flex; align-items:center; justify-content:space-between; gap: 8px; margin: 0 0 12px; }
+.wk-nav .btn-pill-icon{ width: 44px; height: 36px; justify-content:center; padding: 0; font-size: 20px; }
+.wk-range{ font-size: 16px; font-weight:600; color: var(--text-dim); text-align:center; }
 .wk-grid{ display:flex; flex-direction:column; gap: 8px; }
 .wk-day{
   background: var(--surface);
@@ -831,6 +833,39 @@ header{
 .wk-goal.sortable-ghost{ opacity: 0.35; }
 .sr-only{ position:absolute; width:1px; height:1px; overflow:hidden; clip: rect(0 0 0 0); white-space:nowrap; }
 
+/* Commitments: under the goals, plain rows with a checkbox and no filled box. */
+.wk-commits{ list-style:none; margin: 0; padding: 0; }
+.wk-commits:not(:empty){ margin-top: 8px; padding-top: 4px; border-top: 1px dashed rgba(237,232,224,0.22); }
+.wk-commit{ display:flex; align-items:center; gap: 8px; min-height: 38px; padding: 0 0 0 4px; border-radius: 8px; font-size: 13.5px; }
+.wk-commit:not(:has(.drag-handle)){ padding-left: 10px; }
+.wk-commit .drag-handle{ width: 24px; height: 24px; flex:none; }
+.wk-check{ width: 20px; height: 20px; margin: 0; flex:none; accent-color: var(--sage); color-scheme: dark; cursor:pointer; }
+.wk-commit-name{
+  flex:1; min-width:0; text-align:left; overflow-wrap:anywhere;
+  background: transparent; border:none; padding: 8px 0;
+  color: var(--text); font-family:'Inter', sans-serif; font-size: 13.5px;
+}
+button.wk-commit-name{ cursor:pointer; }
+.wk-commit.is-done .wk-commit-name{ color: var(--text-dim); }
+.wk-repeat{ width: 13px; height: 13px; margin-left: 6px; vertical-align: -2px; color: var(--text-dim); }
+.wk-commit.sortable-chosen{ background: var(--surface-2); }
+.wk-commit.sortable-ghost{ opacity: 0.35; }
+.wk-add{
+  display:block; margin-top: 4px; padding: 7px 10px; min-height: 32px;
+  background: transparent; border:none; cursor:pointer;
+  color: var(--text-dim); font-family:'Inter', sans-serif; font-size: 12.5px; font-weight:600;
+}
+.wk-add:active{ color: var(--sage); }
+
+.commit-backdrop{ align-items:flex-start; overflow-y:auto; padding-top: calc(40px + env(safe-area-inset-top)); }
+.commit-form{ display:flex; flex-direction:column; gap: 12px; margin-top: 14px; }
+.commit-saved{ display:flex; flex-wrap:wrap; gap: 6px; }
+.commit-chip{
+  background: var(--surface-2); border: 1px solid var(--border); border-radius: 999px;
+  color: var(--text); font-family:'Inter', sans-serif; font-size: 13px; padding: 7px 12px; cursor:pointer;
+}
+#commitDate{ min-width:0; width:100%; -webkit-appearance:none; appearance:none; min-height: 40px; color-scheme: dark; }
+
 /* Wide windows: the seven days side by side, broader than the rest of the app. */
 @media (min-width: 900px){
   .wk-grid{
@@ -846,4 +881,8 @@ header{
   .wk-goal:not(.no-handle){ padding-left: 3px; }
   .wk-goal-value{ flex-basis:100%; white-space:normal; }
   .wk-goal:not(.no-handle) .wk-goal-value{ padding-left: 30px; }
+  .wk-commit{ gap: 6px; padding-left: 0; }
+  .wk-commit:not(:has(.drag-handle)){ padding-left: 8px; }
+  .wk-commit .drag-handle{ width: 20px; }
+  .wk-check{ width: 16px; height: 16px; }
 }
