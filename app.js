@@ -258,7 +258,6 @@
     periodBounds = fresh;
     renderHomeHeader();
     renderHomeActivities(); renderHomeGoals();
-    renderHomePlan(); // the rolling day list shifts/refills as the day changes
     if(currentPage === 'history') renderHistoryPage();
   }
   document.addEventListener('visibilitychange', ()=>{ if(!document.hidden) checkForPeriodRollover(); });
@@ -318,72 +317,6 @@
   }
 
   // ---------- PAGE: HOME ----------
-  // "This week's plan": all seven days, Monday to Sunday, all week. Each day
-  // shows what was tracked (total + per activity) and, if there's a default
-  // schedule, its Planner items. Today and later days start open; past days
-  // start collapsed (tap a day to open or close it). Goal progress and the
-  // per-day hit/miss strip live on the goal cards, not here.
-  const dayCardOpen = new Map();   // date -> true/false overrides the default
-  function dayCardIsOpen(date){
-    return dayCardOpen.has(date) ? dayCardOpen.get(date) : date >= periodBounds.today;
-  }
-
-  function renderHomePlan(){
-    const titleEl = document.getElementById('homePlanTitle');
-    const daysEl = document.getElementById('homePlanDays');
-    const schedule = schedules.find(s => s.id === currentSettings.defaultScheduleId);
-    titleEl.textContent = schedule ? `This week's plan · ${schedule.name}` : "This week's plan";
-    const today = periodBounds.today;
-    const monday = new Date(periodBounds.weekStart + 'T00:00:00');
-    const noSchedule = schedule ? '' : '<div class="empty-note">No default schedule set — pick one in Planner.</div>';
-
-    daysEl.innerHTML = noSchedule + DAY_KEYS.map((day, i) => {
-      const d = new Date(monday); d.setDate(monday.getDate() + i);
-      const date = dateToStr(d);
-      const isToday = date === today, isPast = date < today;
-      const open = dayCardIsOpen(date);
-
-      const dayEntries = periodEntries.filter(e => e.date === date);
-      const total = dayEntries.reduce((sum, e) => sum + e.durationMinutes, 0);
-      const perActivity = sortedActivities()
-        .map(a => ({ a, mins: dayEntries.filter(e => e.activityId === a.id).reduce((sum, e) => sum + e.durationMinutes, 0) }))
-        .filter(x => x.mins > 0);
-
-      const parts = DAYPART_KEYS
-        .map(part => ({ part, items: (schedule && schedule.days && schedule.days[day] && schedule.days[day][part]) || [] }))
-        .filter(p => p.items.length);
-
-      let body = '';
-      if(perActivity.length){
-        body += `<div class="home-plan-part"><span class="home-plan-part-label">Tracked:</span> ${perActivity.map(x => `${escapeHtml(x.a.name)} ${fmtDuration(x.mins)}`).join(' · ')}</div>`;
-      } else if(isPast){
-        body += '<div class="home-plan-part empty">Nothing tracked</div>';
-      }
-      body += parts.map(p => `<div class="home-plan-part"><span class="home-plan-part-label">${DAYPART_LABELS[p.part]}:</span> ${p.items.map(it => `${escapeHtml(plannerItemName(it))}${plannerItemIsGoal(it) ? ' (goal)' : ''}${plannerItemTime(it) ? ' ' + plannerItemTime(it) : ''}`).join(', ')}</div>`).join('');
-      if(!perActivity.length && !parts.length && !isPast){
-        body += '<div class="home-plan-part empty">Nothing planned</div>';
-      }
-
-      return `
-        <div class="home-plan-day${isToday ? ' is-today' : ''}${isPast ? ' is-past' : ''}">
-          <button class="plan-day-head" type="button" data-date="${date}" aria-expanded="${open}">
-            <span class="plan-day-chevron">${open ? '▾' : '▸'}</span>
-            <span class="home-plan-day-title">${DAY_LABELS[day]}, ${MONTHS_SHORT[d.getMonth()]} ${d.getDate()}${isToday ? '<span class="home-plan-today-tag">Today</span>' : ''}</span>
-            <span class="plan-day-total">${date <= today ? (total ? fmtDuration(total) : '–') : ''}</span>
-          </button>
-          ${open ? `<div class="plan-day-body">${body}</div>` : ''}
-        </div>
-      `;
-    }).join('');
-  }
-
-  document.getElementById('homePlanDays').addEventListener('click', e => {
-    const head = e.target.closest('.plan-day-head');
-    if(!head) return;
-    dayCardOpen.set(head.dataset.date, !dayCardIsOpen(head.dataset.date));
-    renderHomePlan();
-  });
-
   // Drag-to-reorder. One shared order for activities (every list that shows
   // them) and one for goals, stored as `sortOrder` on each doc, so reordering
   // anywhere reorders everywhere and syncs across devices. Drag is confined to
@@ -923,20 +856,27 @@
   // Which goal cards have their activity list open (kept across re-renders).
   const expandedGoalCards = new Set();
 
-  // Mon–Sun strip for one daily goal (✓ hit, ✗ miss, ● today pending, off, Vacation).
+  // Mon–Sun strip for one daily goal. A filled box is a working day, an empty
+  // one is a day off (or before the goal existed); today has a green outline.
+  // Past days show ✓ or ✗, vacation days say so.
   function goalStripHtml(r, today){
     const cells = r.days.map(d => {
-      let icon, cls;
-      if(!d.isWorking){ icon = 'off'; cls = 'is-off'; }
-      else if(d.onVacation){ icon = 'Vacation'; cls = 'is-vacation'; }
-      else if(d.hit){ icon = '✓'; cls = 'is-hit'; }
-      else if(d.date < today){ icon = '✗'; cls = 'is-miss'; }
-      else if(d.date === today){ icon = '●'; cls = 'is-pending'; }
-      else { icon = '·'; cls = 'is-future'; }
-      return `<div class="strip-cell ${cls}${d.date === today ? ' is-today' : ''}">
-        <div class="strip-day">${DAY_SHORT[d.dayKey]}</div>
-        <div class="strip-icon">${icon}</div>
-        <div class="strip-time">${fmtDurationShort(d.minutes)}</div>
+      const isToday = d.date === today;
+      const tracked = d.minutes ? fmtDurationShort(d.minutes) : '';
+      let icon = '', time = tracked, cls, spoken = '';
+      if(!d.isWorking){ cls = 'is-off'; spoken = 'off'; }
+      else if(d.onVacation){ cls = 'is-vacation'; icon = 'Vacation'; time = fmtDurationShort(d.minutes); }
+      else if(d.hit){ cls = 'is-hit'; icon = '✓'; }
+      else if(d.date < today){ cls = 'is-miss'; icon = '✗'; time = fmtDurationShort(d.minutes); }
+      else {
+        cls = 'is-upcoming';
+        spoken = isToday ? 'not met yet' : 'working day';
+        if(isToday) time = tracked || '0m';
+      }
+      return `<div class="strip-cell ${cls}${isToday ? ' is-today' : ''}">
+        <div class="strip-day">${DAY_SHORT[d.dayKey]}${isToday ? '<span class="sr-only">, today</span>' : ''}</div>
+        <div class="strip-icon">${icon}${spoken ? `<span class="sr-only">${spoken}</span>` : ''}</div>
+        <div class="strip-time">${time}</div>
       </div>`;
     }).join('');
     return `<div class="day-strip">${cells}</div>`;
@@ -950,7 +890,6 @@
     renderDayOffMenu();
     if(!list.length){
       box.innerHTML = '<div class="empty-note">No goals yet — add one on the Goals page.</div>';
-      renderHomePlan();
       renderPlanner();
       return;
     }
@@ -986,7 +925,6 @@
       return `<div class="goal-card" data-id="${g.id}"><div class="goal-card-head"><div class="goal-card-name">${escapeHtml(g.name)}</div><div class="drag-handle" title="Drag to reorder">⠿</div></div>${progress}${actsHtml}</div>`;
     }).join('');
     initSortable('homeGoals', box, goalsCol);
-    renderHomePlan();
     renderPlanner();
   }
 
@@ -1928,7 +1866,7 @@
         .sort((a, b) => a.def.sortOrder - b.def.sortOrder)
         .map(x => plannerGoalHtml(x.id, x.def, date, today)).join('');
       return `<section class="wk-day${date === today ? ' is-today' : ''}">
-        <h3 class="wk-day-head">${DAY_SHORT[dayKey]}, ${MONTHS_SHORT[d.getMonth()]} ${d.getDate()}${date === today ? '<span class="home-plan-today-tag">Today</span>' : ''}</h3>
+        <h3 class="wk-day-head">${DAY_SHORT[dayKey]}, ${MONTHS_SHORT[d.getMonth()]} ${d.getDate()}${date === today ? '<span class="wk-today-tag">Today</span>' : ''}</h3>
         <ul class="wk-goals" data-date="${date}">${rows}</ul>
         <ul class="wk-commits" data-date="${date}" aria-label="Commitments">${commitmentsOn(date).map(o => commitmentRowHtml(o, today)).join('')}</ul>
         ${date >= today ? `<button type="button" class="wk-add" data-date="${date}" aria-label="Add commitment on ${fmtDayLong(date)}">+ Add</button>` : ''}
@@ -1946,56 +1884,6 @@
     weekEl.querySelectorAll('.wk-commits').forEach(ul => {
       if(ul.dataset.date >= today) initCommitmentSortable(ul.dataset.date, ul);
     });
-  }
-
-  // ---------- old schedules (read-only, for "This week's plan" on Home) ----------
-  // users/{uid}/schedules/{scheduleId}: { name, days, createdAt }, days being
-  // { monday: {morning:[], afternoon:[], evening:[]}, ... }. The Planner no
-  // longer uses or edits these; the stored data is kept.
-  const DAYPART_KEYS = ['morning','afternoon','evening'];
-  const DAYPART_LABELS = { morning:'Morning', afternoon:'Afternoon', evening:'Evening' };
-
-  function schedulesCol(uid){ return db.collection('users').doc(uid).collection('schedules'); }
-
-  function plannerItemTime(item){
-    return (typeof item.minutes === 'number' && item.minutes > 0) ? fmtDuration(item.minutes) : '';
-  }
-  function plannerItemIsGoal(item){ return !!item.goalId; }
-  function plannerItemName(item){
-    if(plannerItemIsGoal(item)){
-      const g = goals.find(x => x.id === item.goalId);
-      return g ? g.name : '(deleted goal)';
-    }
-    return activityName(item.activityId);
-  }
-
-  let schedules = [];
-  let unsubscribeSchedules = null;
-
-  function settingsDoc(uid){ return metaDoc(uid, 'settings'); }
-  let currentSettings = {};
-  let unsubscribeSettings = null;
-
-  function startSettingsListener(uid){
-    if(unsubscribeSettings) unsubscribeSettings();
-    unsubscribeSettings = settingsDoc(uid).onSnapshot(
-      snap => {
-        currentSettings = snap.exists ? snap.data() : {};
-        renderHomePlan();
-      },
-      err => console.error('settings listener failed', err)
-    );
-  }
-
-  function startSchedulesListener(uid){
-    if(unsubscribeSchedules) unsubscribeSchedules();
-    unsubscribeSchedules = schedulesCol(uid).orderBy('createdAt').onSnapshot(
-      snap => {
-        schedules = snap.docs.map(d => ({ id: d.id, ...d.data() }));
-        renderHomePlan();
-      },
-      err => console.error('schedules listener failed', err)
-    );
   }
 
   // ---------- PAGE: LOG TIME ----------
@@ -3120,8 +3008,6 @@
       startGoalsListener(user.uid);
       startGoalHistoryListener(user.uid);
       startVacationsListener(user.uid);
-      startSchedulesListener(user.uid);
-      startSettingsListener(user.uid);
       startCommitmentsListener(user.uid);
       periodRolloverIntervalHandle = setInterval(checkForPeriodRollover, 60 * 1000);
 
@@ -3141,7 +3027,6 @@
       periodEntries = [];
       allEntries = [];
       activeTimer = null;
-      schedules = [];
       goals = [];
       goalHistory = {};
       goalsFromServer = false;
@@ -3150,7 +3035,6 @@
       commitments = [];
       plannerWeekStart = null;
       lastPlannerHtml = '';
-      currentSettings = {};
       if(unsubscribeActivities){ unsubscribeActivities(); unsubscribeActivities = null; }
       if(unsubscribeTimeEntries){ unsubscribeTimeEntries(); unsubscribeTimeEntries = null; }
       if(unsubscribePeriodEntries){ unsubscribePeriodEntries(); unsubscribePeriodEntries = null; }
@@ -3159,8 +3043,6 @@
       if(unsubscribeGoals){ unsubscribeGoals(); unsubscribeGoals = null; }
       if(unsubscribeGoalHistory){ unsubscribeGoalHistory(); unsubscribeGoalHistory = null; }
       if(unsubscribeVacations){ unsubscribeVacations(); unsubscribeVacations = null; }
-      if(unsubscribeSchedules){ unsubscribeSchedules(); unsubscribeSchedules = null; }
-      if(unsubscribeSettings){ unsubscribeSettings(); unsubscribeSettings = null; }
       if(unsubscribeCommitments){ unsubscribeCommitments(); unsubscribeCommitments = null; }
       if(timerTickHandle){ clearInterval(timerTickHandle); timerTickHandle = null; }
       if(timerPollHandle){ clearInterval(timerPollHandle); timerPollHandle = null; }

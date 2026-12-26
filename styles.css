@@ -14,6 +14,8 @@
   --coral-dim: rgba(210,105,79,0.14);
   --blue: #7ea6d9;
   --blue-dim: rgba(126,166,217,0.14);
+  --day-fill: #414c46;   /* goal-card strip: a working day still to come */
+  --day-off: #868f88;    /* and the name of a day off */
 }
 *{box-sizing:border-box;}
 html,body{margin:0;padding:0;}
@@ -536,16 +538,8 @@ header{
 .home-activity-item.sortable-ghost{ opacity: 0.35; }
 .home-activity-item.sortable-drag{ box-shadow: 0 10px 28px rgba(0,0,0,0.45); }
 
-/* HOME PAGE: THIS WEEK'S PLAN (read-only) */
-.home-plan-day{
-  background: var(--surface);
-  border: 1px solid var(--border);
-  border-radius: 10px;
-  padding: 10px 12px;
-  margin-bottom: 6px;
-}
-.home-plan-day-title{ font-size: 13.5px; font-weight:600; }
-.home-plan-today-tag{
+/* "Today" label on the Planner */
+.wk-today-tag{
   font-size: 10px;
   font-weight:700;
   text-transform: uppercase;
@@ -557,10 +551,6 @@ header{
   margin-left: 6px;
   vertical-align: middle;
 }
-.home-plan-part{ font-size: 12.5px; color: var(--text-dim); margin-top: 3px; }
-.home-plan-part.empty{ color: var(--text-faint); font-style: italic; }
-.home-plan-part-label{ font-weight:600; color: var(--text-faint); }
-
 /* GOALS PAGE */
 .goal-target-row{ display:flex; align-items:center; gap: 8px; }
 .goal-target-row .form-input{ width: 76px; text-align:center; }
@@ -633,25 +623,30 @@ header{
 
 /* HOME: THIS WEEK'S RESULTS */
 .day-strip{ display:grid; grid-template-columns: repeat(7, 1fr); gap: 3px; margin: 2px 0 4px; }
+/* Every cell has the same three rows, so day names line up whether or not the
+   box is filled. An off day has no box at all. */
 .strip-cell{
   background: var(--surface);
   border: 1px solid var(--border);
   border-radius: 8px;
-  padding: 6px 0;
+  padding: 3px 0;
   text-align:center;
   min-width:0;
 }
-.strip-cell.is-today{ border-color: var(--sage); }
 .strip-day{ font-size: 10.5px; color: var(--text-faint); font-weight:600; }
-.strip-icon{ font-size: 15px; line-height: 1.5; font-weight:700; color: var(--text-faint); }
-.strip-time{ font-size: 10.5px; color: var(--text-dim); white-space:nowrap; }
+.strip-icon{ font-size: 15px; height: 19px; line-height: 19px; font-weight:700; color: var(--text-faint); }
+.strip-time{ font-size: 10.5px; height: 14px; line-height: 14px; color: var(--text-dim); white-space:nowrap; }
+.strip-cell.is-upcoming{ background: var(--day-fill); border-color: transparent; }
+.strip-cell.is-upcoming .strip-day{ color: var(--text); }
+.strip-cell.is-upcoming .strip-time{ color: var(--text); }
+.strip-cell.is-off{ background: transparent; border-color: transparent; }
+.strip-cell.is-off .strip-day{ color: var(--day-off); }
+.strip-cell.is-off .strip-time{ color: var(--day-off); }
 .strip-cell.is-hit .strip-icon{ color: var(--sage); }
 .strip-cell.is-hit{ background: var(--sage-dim); }
 .strip-cell.is-miss .strip-icon{ color: var(--coral); }
 .strip-cell.is-miss{ background: var(--coral-dim); }
-.strip-cell.is-pending .strip-icon{ color: #ffffff; font-size: 11px; line-height: 2.2; }
-.strip-cell.is-off .strip-icon{ font-size: 10.5px; font-weight:500; line-height: 2.1; }
-.strip-cell.is-off{ opacity: 0.7; }
+.strip-cell.is-today{ border-color: var(--sage); }
 
 /* TIMER: GOAL COUNTDOWNS */
 .timer-goals{ text-align:center; margin: 2px 0 10px; display:flex; flex-direction:column; gap: 3px; }
@@ -701,7 +696,7 @@ header{
 .vac-scale-row{ align-items:flex-start; }
 .vac-scale-row small{ display:block; margin-top: 3px; font-size: 12px; color: var(--text-faint); font-weight:400; }
 .strip-cell.is-vacation{ background: var(--blue-dim); }
-.strip-cell.is-vacation .strip-icon{ font-size: 9.5px; font-weight:500; line-height: 2.3; color: var(--blue); }
+.strip-cell.is-vacation .strip-icon{ font-size: 9.5px; font-weight:500; color: var(--blue); }
 .section-title + .section-block{ margin-top: 16px; }
 
 .goal-vacation-note{ font-size: 12px; font-weight:500; color: var(--blue); margin: 4px 0 2px; }
@@ -749,11 +744,6 @@ header{
 
 /* HOME: COMPACT GOAL CARDS + WHOLE-WEEK PLAN */
 .goal-card{ padding: 10px 12px; margin-bottom: 8px; }
-.strip-cell{ padding: 3px 0; }
-.strip-icon{ line-height: 1.25; }
-.strip-cell.is-pending .strip-icon{ line-height: 1.7; }
-.strip-cell.is-off .strip-icon{ line-height: 1.7; }
-.strip-cell.is-vacation .strip-icon{ line-height: 1.9; }
 .goal-toggle{
   display:block;
   width:100%;
@@ -770,26 +760,6 @@ header{
   cursor:pointer;
 }
 .goal-activity-row{ padding: 6px 0 0; }
-.home-plan-day.is-today{ border-color: var(--sage); }
-.plan-day-head{
-  display:flex;
-  align-items:center;
-  gap: 8px;
-  width:100%;
-  background: transparent;
-  border:none;
-  padding: 0;
-  color: var(--text);
-  font-family:'Inter', sans-serif;
-  text-align:left;
-  cursor:pointer;
-}
-.plan-day-chevron{ color: var(--text-faint); font-size: 12px; width: 12px; flex:none; }
-.plan-day-head .home-plan-day-title{ flex:1; }
-.plan-day-total{ font-size: 13px; font-weight:500; color: var(--text-dim); }
-.plan-day-body{ margin-top: 4px; padding-left: 20px; }
-.home-plan-day.is-past .plan-day-total{ color: var(--text); }
-
 /* PLANNER: THE WEEK */
 .wk-nav{ display:flex; align-items:center; justify-content:space-between; gap: 8px; margin: 0 0 12px; }
 .wk-nav .btn-pill-icon{ width: 44px; height: 36px; justify-content:center; padding: 0; font-size: 20px; }
@@ -876,7 +846,7 @@ button.wk-commit-name{ cursor:pointer; }
     grid-template-columns: repeat(7, minmax(0, 1fr));
   }
   .wk-day{ padding: 8px; }
-  .wk-day-head .home-plan-today-tag{ display:inline-block; margin-left: 4px; }
+  .wk-day-head .wk-today-tag{ display:inline-block; margin-left: 4px; }
   .wk-goal{ flex-wrap:wrap; gap: 2px 6px; padding: 6px 8px; align-content:center; }
   .wk-goal:not(.no-handle){ padding-left: 3px; }
   .wk-goal-value{ flex-basis:100%; white-space:normal; }
