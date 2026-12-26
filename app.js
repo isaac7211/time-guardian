@@ -715,6 +715,24 @@
     return live ? goalDef(live) : null;
   }
 
+  // The first day a goal counts, deleted or not.
+  function goalStartOn(goalId){
+    const live = goals.find(g => g.id === goalId);
+    return live ? goalStartDate(live) : goalHistory[goalId]?.startDate || '';
+  }
+
+  // Deleted goals, as they last were (they still show in past weeks).
+  function deletedGoals(){
+    return Object.entries(goalHistory)
+      .filter(([id, h]) => latestVersion(h)?.deleted && !goals.some(g => g.id === id))
+      .map(([id, h]) => {
+        const last = Object.keys(h.versions).sort().reverse().map(d => h.versions[d]).find(v => !v.deleted);
+        return last ? { id, ...last, startDate: h.startDate, deleted: true } : null;
+      })
+      .filter(Boolean)
+      .sort((a, b) => a.sortOrder - b.sortOrder);
+  }
+
   // Adds a goal change to `batch` under today's date. `previous` is the goal
   // as it was before the change (absent for a new goal).
   function recordGoalVersion(batch, goalId, version, previous){
@@ -798,23 +816,30 @@
   // Past days use the goal as it was that day (see goal history): a daily
   // goal's weekly target is the sum of each day's own target, and a weekly
   // goal's target is the one in force at the end of the week.
+  //
+  // Days before the goal existed are never judged and don't add to the target,
+  // though time tracked on them still counts toward the weekly total. A daily
+  // goal with no working days since it started is skipped (`noDays`), and
+  // `none` means it didn't exist at all that week.
   function scoreGoalForWeek(goal, weekMondayStr, entries, vacs = vacations){
+    const start = goalStartDate(goal);
     const monday = new Date(weekMondayStr + 'T00:00:00');
     const days = DAY_KEYS.map((dayKey, i) => {
       const d = new Date(monday); d.setDate(monday.getDate() + i);
       const date = dateToStr(d);
       const def = goalDefOn(goal.id, date);   // null once deleted
       const ids = new Set(def ? def.activityIds : []);
-      const target = def ? def.targetMinutes : 0;
+      const started = date >= start;
+      const target = def && started ? def.targetMinutes : 0;
       const minutes = entries
         .filter(e => e.date === date && ids.has(e.activityId))
         .reduce((sum, e) => sum + e.durationMinutes, 0);
       const covering = vacs.filter(v => (v.goalIds || []).includes(goal.id) && date >= v.startDate && date <= v.endDate);
       const onVacation = covering.length > 0;
       const scaledOff = covering.some(v => v.scalePartialWeeks);
-      const isWorking = !!def && def.type === 'daily' && def.workingDays.includes(dayKey);
+      const isWorking = started && !!def && def.type === 'daily' && def.workingDays.includes(dayKey);
       const scored = isWorking && !onVacation;
-      return { dayKey, date, def, target, minutes, isWorking, onVacation, scaledOff, scored, hit: scored ? minutes >= target : null };
+      return { dayKey, date, def, started, target, minutes, isWorking, onVacation, scaledOff, scored, hit: scored ? minutes >= target : null };
     });
     const lastDay = [...days].reverse().find(d => d.def);
     const { type, targetMinutes: fullTarget } = lastDay ? lastDay.def : goalDef(goal);
@@ -832,6 +857,8 @@
     return {
       type, fullTarget,
       days, weeklyMinutes, weeklyTarget, skipped,
+      noDays: type === 'daily' && !days.some(d => d.isWorking),
+      none: !days.some(d => d.def && d.started),
       weeklyHit: skipped ? null : weeklyMinutes >= weeklyTarget,
       workingDayCount: scoredDays.length,
       daysHit: scoredDays.filter(d => d.hit).length,
@@ -884,7 +911,7 @@
 
   // Small line under a goal's result when any day this week is on vacation.
   function vacationNoteHtml(g, r){
-    const off = r.days.filter(d => d.onVacation).map(d => d.dayKey);
+    const off = r.days.filter(d => d.onVacation && d.started).map(d => d.dayKey);
     if(!off.length) return '';
     let text = off.length === 7 ? 'Vacation all week' : `Vacation: ${fmtDayRanges(off)}`;
     if(r.type !== 'daily' && !r.skipped && r.weeklyTarget !== r.fullTarget){
@@ -932,7 +959,9 @@
 
     box.innerHTML = scored.map(({ g, r }) => {
       const textRow = (label, text) => `<div class="goal-progress"><div class="goal-progress-line"><span class="goal-progress-label">${label}</span><span class="goal-progress-amount">${text}</span></div></div>`;
-      const weekRow = r.skipped ? textRow('This week', 'Vacation') : goalProgressHtml('This week', r.weeklyMinutes, r.weeklyTarget);
+      const weekRow = r.noDays ? textRow('This week', r.weeklyMinutes ? `${fmtDuration(r.weeklyMinutes)} tracked` : 'No working days')
+        : r.skipped ? textRow('This week', 'Vacation')
+        : goalProgressHtml('This week', r.weeklyMinutes, r.weeklyTarget);
       let progress;
       if(g.type === 'daily'){
         const t = r.days.find(d => d.date === today);
@@ -1386,7 +1415,8 @@
   // One goal on one day. `def` is the goal as it was (or is) that day. A day
   // is only "not met" once it's over, and a vacation day never is.
   function plannerGoalHtml(id, def, date, today){
-    const tracked = periodEntries
+    // The week listener only holds the current week onward.
+    const tracked = (date < periodBounds.weekStart ? allEntries : periodEntries)
       .filter(e => e.date === date && def.activityIds.includes(e.activityId))
       .reduce((sum, e) => sum + e.durationMinutes, 0);
     const onVacation = vacations.some(v => (v.goalIds || []).includes(id) && date >= v.startDate && date <= v.endDate);
@@ -1462,8 +1492,9 @@
         id: c.id, slot, date,
         name: (c.names || {})[slot] || c.name,
         done: !!(c.done || {})[slot],
-        // still coming back after this one?
-        repeats: !!c.repeat && (!c.until || addDays(slot, 7) <= c.until
+        // Still coming back after this one? A day that's over just keeps the
+        // icon it had, whatever happened to the series since.
+        repeats: !!c.repeat && (date < periodBounds.today || !c.until || addDays(slot, 7) <= c.until
           || laterSeries(c).some(n => !n.until || n.until >= n.date)),
         order: commitmentOrderOn(c, date),
         createdMs: c.createdMs || 0,
@@ -1526,8 +1557,10 @@
       // Keep "only this one" removals, moves and ticks on later weeks, as
       // long as they're still on the same weekday.
       if(weekdayFromDateStr(replacement.date) === weekdayFromDateStr(slot)){
+        // and its place in the day
+        replacement.orders[replacement.date] = commitmentOrderOn(c, replacement.date);
         [c, ...laterSeries(c)].forEach(src => {
-          ['skip', 'done', 'moved'].forEach(map => {
+          ['skip', 'done', 'moved', 'orders'].forEach(map => {
             Object.entries(src[map] || {}).forEach(([k, v]) => {
               if(k >= replacement.date && !(map === 'moved' && v < periodBounds.today)) replacement[map][k] = v;
             });
@@ -1848,12 +1881,18 @@
   }
 
   // ----- which week is showing -----
+  // Past weeks are saved from the week this Planner was released; there's
+  // nothing to page back to before it. Goals there come from goal history,
+  // tracked time and vacations are read live, and only the commitment
+  // checkboxes can be changed.
+  const FIRST_PLANNER_WEEK = '2026-12-21';
   let plannerWeekStart = null;   // null = the current week
   function shownWeekStart(){
-    return plannerWeekStart && plannerWeekStart > periodBounds.weekStart ? plannerWeekStart : periodBounds.weekStart;
+    if(!plannerWeekStart) return periodBounds.weekStart;
+    return plannerWeekStart < FIRST_PLANNER_WEEK ? FIRST_PLANNER_WEEK : plannerWeekStart;
   }
   function showWeek(weekStart){
-    plannerWeekStart = weekStart && weekStart > periodBounds.weekStart ? weekStart : null;
+    plannerWeekStart = weekStart && weekStart !== periodBounds.weekStart ? weekStart : null;
     renderPlanner();
   }
   document.getElementById('wkPrev').addEventListener('click', ()=> showWeek(addDays(shownWeekStart(), -7)));
@@ -1869,7 +1908,7 @@
     const weekStart = shownWeekStart();
     const isThisWeek = weekStart === periodBounds.weekStart;
     document.getElementById('plannerWeekRange').textContent = fmtWeekRange(weekStart);
-    document.getElementById('wkPrev').disabled = isThisWeek;
+    document.getElementById('wkPrev').disabled = weekStart <= FIRST_PLANNER_WEEK;
     document.getElementById('wkThis').hidden = isThisWeek;
     const today = periodBounds.today;
     const monday = new Date(weekStart + 'T00:00:00');
@@ -1883,9 +1922,7 @@
         .map(id => {
           const def = goalDefOn(id, date);
           if(!def || def.type !== 'daily' || !def.workingDays.includes(dayKey)) return null;
-          const live = goals.find(g => g.id === id);
-          const start = live ? goalStartDate(live) : goalHistory[id].startDate;
-          return date >= start ? { id, def } : null;
+          return date >= goalStartOn(id) ? { id, def } : null;
         })
         .filter(Boolean)
         .sort((a, b) => a.def.sortOrder - b.def.sortOrder)
@@ -2059,6 +2096,7 @@
     unsubscribeAllEntries = timeEntriesCol(uid).onSnapshot(
       snap => {
         allEntries = snap.docs.map(d => ({ id: d.id, ...d.data() }));
+        renderPlanner();   // past weeks
         if(currentPage === 'history') renderHistoryPage();
       },
       err => console.error('all-entries listener failed', err)
@@ -2210,18 +2248,24 @@
     return !(createdWeekStr && weekMondayStr < createdWeekStr);
   }
 
+  // A goal's result for a completed week, or null if it wasn't there to be
+  // scored: before it existed, after it was deleted, or (weekly goals) deleted
+  // before the week ended.
+  function historyGoalResult(goal, weekMondayStr, entries){
+    const r = scoreGoalForWeek(goal, weekMondayStr, entries, vacations);
+    if(r.none) return null;
+    if(goal.deleted && r.type !== 'daily' && !r.days[6].def) return null;
+    return r;
+  }
+
   // Goal results per completed week, using the same Mon–Sun maths as Home
-  // (scoreGoalForWeek), so vacations, reduced targets and skipped weeks agree
-  // everywhere. Weeks before a goal existed show "–" (not counted). The
-  // Overall column covers every counted week since the goal was created, not
-  // just the columns in view; fully-vacation weeks are left out of it.
+  // (scoreGoalForWeek) and the same saved goal versions as the Planner, so
+  // the pages agree. Deleted goals keep their past weeks. The Overall column
+  // covers every counted week since the goal was created; vacation weeks and
+  // weeks with no working days are left out of it.
   function renderHistoryGoals(weekMondays){
     const block = document.getElementById('historyGoalsBlock');
     const titleEl = document.getElementById('historyActivitiesTitle');
-    const list = sortedGoals();
-    block.hidden = list.length === 0;
-    titleEl.hidden = list.length === 0;   // the "Activities" label only when there are two tables
-    if(!list.length) return;
 
     const weekEntries = {};
     weekMondays.forEach(w => {
@@ -2237,15 +2281,20 @@
     });
     html += '</tr></thead><tbody>';
 
-    list.forEach(g => {
-      const createdWeek = activityCreatedWeekMonday(g);
-      const results = weekMondays.map(w => weekAppliesToActivity(w, createdWeek) ? scoreGoalForWeek(g, w, weekEntries[w], vacations) : null);
+    const rows = [...sortedGoals(), ...deletedGoals()]
+      .map(g => ({ g, results: weekMondays.map(w => historyGoalResult(g, w, weekEntries[w])) }))
+      .filter(x => !x.g.deleted || x.results.some(Boolean));
+    block.hidden = rows.length === 0;
+    titleEl.hidden = rows.length === 0;   // the "Activities" label only when there are two tables
+    if(!rows.length) return;
+
+    rows.forEach(({ g, results }) => {
       const counted = results.filter(r => r && !r.skipped);
       const weeksMet = counted.filter(r => r.weeklyHit).length;
       const daysHit = counted.reduce((n, r) => n + r.daysHit, 0);
       const daysScored = counted.reduce((n, r) => n + r.workingDayCount, 0);
 
-      html += `<tr><td class="hist-activity-col">${escapeHtml(g.name)}</td>`;
+      html += `<tr><td class="hist-activity-col">${escapeHtml(g.name)}${g.deleted ? '<div class="hist-sub">deleted</div>' : ''}</td>`;
       if(!counted.length){
         html += '<td class="hist-na">–</td>';
       } else {
@@ -2254,6 +2303,10 @@
       results.forEach((r, i) => {
         const tap = `data-goal="${g.id}" data-week="${weekMondays[i]}"`;
         if(!r){ html += '<td class="hist-na">–</td>'; return; }
+        if(r.noDays){
+          html += `<td class="hist-na hist-tap" ${tap}><div>–</div>${r.weeklyMinutes ? `<div class="hist-sub">${fmtDuration(r.weeklyMinutes)}</div>` : ''}</td>`;
+          return;
+        }
         if(r.skipped){
           html += `<td class="hist-cell-vac hist-tap" ${tap}><div class="hist-main">Vacation</div><div class="hist-sub">${fmtDuration(r.weeklyMinutes)}</div></td>`;
           return;
@@ -2377,12 +2430,15 @@
   function closeHistoryDetail(){ historyDetailEl.hidden = true; }
 
   function openGoalWeekDetail(goalId, weekMondayStr){
-    const g = goals.find(x => x.id === goalId);
+    const g = goals.find(x => x.id === goalId) || deletedGoals().find(x => x.id === goalId);
     if(!g) return;
     const r = scoreGoalForWeek(g, weekMondayStr, weekEntriesFor(weekMondayStr), vacations);
+    const lastDef = [...r.days].reverse().find(d => d.def)?.def;
     const rows = r.days.map(d => {
       let status = '', cls = '';
-      if(r.type === 'daily'){
+      if(!d.started){ status = ''; }
+      else if(!d.def){ status = 'Deleted'; cls = 'is-off'; }
+      else if(r.type === 'daily'){
         if(!d.isWorking){ status = 'Day off'; cls = 'is-off'; }
         else if(d.onVacation){ status = 'Vacation'; cls = 'is-vacation'; }
         else if(d.hit){ status = '✓ Hit'; cls = 'is-hit'; }
@@ -2392,14 +2448,15 @@
     });
     const foot = [];
     if(r.skipped){
-      foot.push(`<strong>Vacation week</strong> — not scored`);
+      foot.push(r.noDays ? `<strong>No working days</strong> — not scored` : `<strong>Vacation week</strong> — not scored`);
       foot.push(`${fmtDuration(r.weeklyMinutes)} tracked`);
     } else {
       foot.push(`<strong>Week total:</strong> ${fmtDuration(r.weeklyMinutes)} / ${fmtDuration(r.weeklyTarget)}${r.weeklyHit ? ' ✓' : ''}`);
       if(r.type === 'daily') foot.push(`${r.daysHit} of ${r.workingDayCount} days hit`);
       if(r.type !== 'daily' && r.weeklyTarget !== r.fullTarget) foot.push(`Target reduced from ${fmtDuration(r.fullTarget)} for days off`);
     }
-    showHistoryDetail(g.name, weekMondayStr, rows, foot);
+    // Under the name it had that week, as on the Planner.
+    showHistoryDetail(lastDef ? lastDef.name : g.name, weekMondayStr, rows, foot);
   }
 
   function openActivityWeekDetail(activityId, weekMondayStr){
@@ -2561,7 +2618,7 @@
         }
       }
       lines.push(r.skipped
-        ? { label: `${g.name} this week`, text: 'Vacation', kind: 'off' }
+        ? { label: `${g.name} this week`, text: r.noDays ? 'No working days' : 'Vacation', kind: 'off' }
         : { label: `${g.name} this week`, ...countdownValue(r.weeklyTarget * 60000 - weekMs) });
     });
     return lines;
