@@ -404,7 +404,7 @@
     return true;
   }
 
-  function initSortable(key, listEl, colFn){
+  function initSortable(key, listEl, colFn, toFullOrder){
     if(sortables[key]){ sortables[key].destroy(); delete sortables[key]; }
     if(typeof Sortable === 'undefined' || !listEl || !listEl.children.length) return;
     sortables[key] = new Sortable(listEl, {
@@ -413,11 +413,13 @@
       onStart: ()=>{ dragActive = true; },
       onEnd: async (evt)=>{
         dragActive = false;
+        lastPlannerHtml = '';   // the DOM was moved by hand; redraw it
         if(!currentUid || evt.oldIndex === evt.newIndex){
           if(renderAfterDrag){ renderAfterDrag = false; renderAllOrdered(); }
           return;
         }
-        const ids = [...listEl.children].map(el => el.dataset.id).filter(Boolean);
+        const moved = [...listEl.children].map(el => el.dataset.id).filter(Boolean);
+        const ids = toFullOrder ? toFullOrder(moved) : moved;
         const batch = db.batch();
         ids.forEach((id, idx) => batch.update(colFn(currentUid).doc(id), { sortOrder: idx }));
         try{ await batch.commit(); }
@@ -792,6 +794,7 @@
     if(!list.length){
       box.innerHTML = '<div class="empty-note">No goals yet — add one on the Goals page.</div>';
       renderHomePlan();
+      renderPlanner();
       return;
     }
     const today = periodBounds.today;
@@ -825,6 +828,7 @@
     }).join('');
     initSortable('homeGoals', box, goalsCol);
     renderHomePlan();
+    renderPlanner();
   }
 
   document.getElementById('homeGoals').addEventListener('click', e => {
@@ -976,7 +980,7 @@
         await goalsCol(currentUid).doc(id).update(fields);
       } else {
         await goalsCol(currentUid).add({
-          ...fields, sortOrder: Date.now(),
+          ...fields, sortOrder: Date.now(), startDate: todayDateStr(),
           createdAt: firebase.firestore.FieldValue.serverTimestamp(),
         });
       }
@@ -1219,28 +1223,107 @@
   document.getElementById('dayOffYesterday').addEventListener('click', ()=> markDayOff(-1, 'Yesterday'));
 
   // ---------- PAGE: PLANNER ----------
-  // users/{uid}/schedules/{scheduleId}: { name, days, createdAt }
-  // days: { monday: {morning:[], afternoon:[], evening:[]}, ... sunday: {...} }
-  // Each day-part array holds { activityId, minutes? } assignments (minutes optional). Day-part
-  // granularity only, per spec — no exact clock times.
+  // This week, Monday to Sunday, filled in from the daily goals: each one
+  // appears on its working days, starting the day it was created. Goals are
+  // changed on the Goals page; here they can only be dragged into a new order
+  // (today and later). Weekly-only goals don't appear.
   const DAY_KEYS = ['monday','tuesday','wednesday','thursday','friday','saturday','sunday'];
   const DAY_LABELS = { monday:'Monday', tuesday:'Tuesday', wednesday:'Wednesday', thursday:'Thursday', friday:'Friday', saturday:'Saturday', sunday:'Sunday' };
+
+  // The first day a goal counts: the local date it was created on.
+  function goalStartDate(goal){
+    if(goal.startDate) return goal.startDate;
+    if(goal.createdAt && typeof goal.createdAt.toDate === 'function') return dateToStr(goal.createdAt.toDate());
+    return todayDateStr();   // just added, server time not back yet
+  }
+
+  // The running session's time for a goal on a date (a session counts toward
+  // the day it started).
+  function runningMsForGoal(goal, date){
+    if(!activeTimer || msToDateStr(activeTimer.startTime) !== date) return 0;
+    return (goal.activityIds || []).includes(activeTimer.activityId) ? timerActiveMs(activeTimer) : 0;
+  }
+
+  // One goal on one day. `day` is that day's row from scoreGoalForWeek. A day
+  // is only "not met" once it's over, and a vacation day never is.
+  function plannerGoalHtml(goal, day, today){
+    const ms = day.minutes * 60000 + runningMsForGoal(goal, day.date);
+    const minutes = Math.floor(ms / 60000);   // never shows the target before it's reached
+    const progress = `${fmtDuration(minutes)} / ${fmtDuration(goal.targetMinutes)}`;
+    let state, value = progress, mark = '', markLabel = '';
+    if(day.onVacation){
+      state = 'vacation';
+      value = minutes ? `${fmtDuration(minutes)} · Vacation` : 'Vacation';
+    } else if(ms >= goal.targetMinutes * 60000){
+      state = 'met'; mark = '✓'; markLabel = 'met';
+    } else if(day.date < today){
+      state = 'missed'; mark = '✗'; markLabel = 'not met';
+    } else if(day.date > today){
+      state = 'future';
+      if(!minutes) value = fmtDuration(goal.targetMinutes);
+    } else {
+      state = 'pending';
+    }
+    const canDrag = day.date >= today;
+    return `<li class="wk-goal is-${state}${canDrag ? '' : ' no-handle'}" data-id="${goal.id}">
+      ${canDrag ? '<span class="drag-handle" title="Drag to reorder">⠿</span>' : ''}
+      <span class="wk-goal-name">${escapeHtml(goal.name)}</span>
+      <span class="wk-goal-value">${mark ? `<span class="wk-mark" aria-hidden="true">${mark}</span><span class="sr-only">${markLabel}: </span>` : ''}${value}</span>
+    </li>`;
+  }
+
+  // A day shows only some goals, so dragging there rearranges just those
+  // within the full shared order and leaves every other goal where it was.
+  function mergeGoalOrder(visibleIds){
+    const moving = new Set(visibleIds);
+    const queue = [...visibleIds];
+    return sortedGoals().map(g => moving.has(g.id) ? queue.shift() : g.id);
+  }
+
+  // Re-rendered every second while a timer runs, so the DOM is only touched
+  // when something visible actually changed.
+  let lastPlannerHtml = '';
+  function renderPlanner(){
+    if(deferIfDragging()) return;
+    const weekEl = document.getElementById('plannerWeek');
+    document.getElementById('plannerWeekRange').textContent = fmtWeekRange(periodBounds.weekStart);
+    const today = periodBounds.today;
+    const monday = new Date(periodBounds.weekStart + 'T00:00:00');
+    const daily = sortedGoals().filter(g => g.type === 'daily')
+      .map(g => ({ g, start: goalStartDate(g), r: scoreGoalForWeek(g, periodBounds.weekStart, periodEntries) }));
+
+    const html = DAY_KEYS.map((dayKey, i) => {
+      const d = new Date(monday); d.setDate(monday.getDate() + i);
+      const date = dateToStr(d);
+      const rows = daily.filter(x => x.r.days[i].isWorking && date >= x.start)
+        .map(x => plannerGoalHtml(x.g, x.r.days[i], today)).join('');
+      return `<section class="wk-day${date === today ? ' is-today' : ''}">
+        <h3 class="wk-day-head">${DAY_SHORT[dayKey]}, ${MONTHS_SHORT[d.getMonth()]} ${d.getDate()}${date === today ? '<span class="home-plan-today-tag">Today</span>' : ''}</h3>
+        <ul class="wk-goals" data-date="${date}">${rows}</ul>
+      </section>`;
+    }).join('');
+
+    if(html === lastPlannerHtml) return;
+    lastPlannerHtml = html;
+    Object.keys(sortables).filter(k => k.startsWith('planner:')).forEach(k => { sortables[k].destroy(); delete sortables[k]; });
+    weekEl.innerHTML = html;
+    weekEl.querySelectorAll('.wk-goals').forEach(ul => {
+      if(ul.dataset.date >= today) initSortable(`planner:${ul.dataset.date}`, ul, goalsCol, mergeGoalOrder);
+    });
+  }
+
+  // ---------- old schedules (read-only, for "This week's plan" on Home) ----------
+  // users/{uid}/schedules/{scheduleId}: { name, days, createdAt }, days being
+  // { monday: {morning:[], afternoon:[], evening:[]}, ... }. The Planner no
+  // longer uses or edits these; the stored data is kept.
   const DAYPART_KEYS = ['morning','afternoon','evening'];
   const DAYPART_LABELS = { morning:'Morning', afternoon:'Afternoon', evening:'Evening' };
 
   function schedulesCol(uid){ return db.collection('users').doc(uid).collection('schedules'); }
 
-  // A Planner item's time is optional: older items carry `minutes`, newer
-  // ones can be a plain note ({ activityId } only). Everything that shows a
-  // Planner time goes through here so a missing time is just a name — never
-  // "0 min" and never an error.
   function plannerItemTime(item){
     return (typeof item.minutes === 'number' && item.minutes > 0) ? fmtDuration(item.minutes) : '';
   }
-
-  // A day-part item is either an activity ({ activityId }) or a goal
-  // ({ goalId }), each with an optional `minutes`. A goal that's since been
-  // deleted shows as "(deleted goal)", like deleted activities do.
   function plannerItemIsGoal(item){ return !!item.goalId; }
   function plannerItemName(item){
     if(plannerItemIsGoal(item)){
@@ -1250,21 +1333,9 @@
     return activityName(item.activityId);
   }
 
-  function emptyScheduleDays(){
-    const days = {};
-    DAY_KEYS.forEach(d => { days[d] = { morning: [], afternoon: [], evening: [] }; });
-    return days;
-  }
-  function cloneDays(days){ return JSON.parse(JSON.stringify(days || emptyScheduleDays())); }
-
   let schedules = [];
   let unsubscribeSchedules = null;
-  let editingScheduleId = null;
 
-  // Default/favorite schedule: a single pointer on the settings doc rather
-  // than a per-schedule boolean flag, so there's no way for two schedules
-  // to ever both be "the default" and no multi-doc transaction needed to
-  // switch — one field, one write.
   function settingsDoc(uid){ return metaDoc(uid, 'settings'); }
   let currentSettings = {};
   let unsubscribeSettings = null;
@@ -1274,18 +1345,10 @@
     unsubscribeSettings = settingsDoc(uid).onSnapshot(
       snap => {
         currentSettings = snap.exists ? snap.data() : {};
-        renderPlannerList();
-        if(editingScheduleId) renderPlannerEdit();
         renderHomePlan();
       },
       err => console.error('settings listener failed', err)
     );
-  }
-
-  async function setDefaultSchedule(id){
-    if(!currentUid || currentSettings.defaultScheduleId === id) return;
-    try{ await settingsDoc(currentUid).set({ defaultScheduleId: id }, { merge: true }); }
-    catch(err){ console.error('set default schedule failed', err); alert('Could not set default — see console.'); }
   }
 
   function startSchedulesListener(uid){
@@ -1293,255 +1356,10 @@
     unsubscribeSchedules = schedulesCol(uid).orderBy('createdAt').onSnapshot(
       snap => {
         schedules = snap.docs.map(d => ({ id: d.id, ...d.data() }));
-        renderPlannerList();
-        if(editingScheduleId) renderPlannerEdit();
         renderHomePlan();
       },
       err => console.error('schedules listener failed', err)
     );
-  }
-
-  function renderPlannerList(){
-    const list = document.getElementById('scheduleList');
-    const emptyEl = document.getElementById('plannerEmpty');
-    list.innerHTML = '';
-    emptyEl.hidden = schedules.length > 0;
-    schedules.forEach(s => {
-      const isDefault = currentSettings.defaultScheduleId === s.id;
-      const li = document.createElement('li');
-      li.className = 'schedule-item';
-      li.innerHTML = `
-        <div>
-          <div class="name">${escapeHtml(s.name)}</div>
-          ${isDefault ? '<div class="schedule-default-label">★ Default</div>' : ''}
-        </div>
-        <div class="item-actions">
-          <button class="icon-btn favorite-schedule-btn${isDefault ? ' is-favorite' : ''}" data-id="${s.id}" title="${isDefault ? 'Default schedule' : 'Set as default'}" type="button">${isDefault ? '★' : '☆'}</button>
-          <button class="icon-btn edit-schedule-btn" data-id="${s.id}" title="Edit" type="button">✎</button>
-          <button class="icon-btn duplicate-schedule-btn" data-id="${s.id}" title="Duplicate" type="button">⧉</button>
-          <button class="icon-btn danger delete-schedule-btn" data-id="${s.id}" title="Delete" type="button">✕</button>
-        </div>
-      `;
-      list.appendChild(li);
-    });
-  }
-
-  document.getElementById('scheduleList').addEventListener('click', (e)=>{
-    const favBtn = e.target.closest('.favorite-schedule-btn');
-    const editBtn = e.target.closest('.edit-schedule-btn');
-    const dupBtn = e.target.closest('.duplicate-schedule-btn');
-    const delBtn = e.target.closest('.delete-schedule-btn');
-    if(favBtn) setDefaultSchedule(favBtn.dataset.id);
-    else if(editBtn) openScheduleEditor(editBtn.dataset.id);
-    else if(dupBtn) duplicateSchedule(dupBtn.dataset.id);
-    else if(delBtn) deleteSchedule(delBtn.dataset.id);
-  });
-
-  function showPlannerListView(){
-    editingScheduleId = null;
-    document.getElementById('plannerListView').hidden = false;
-    document.getElementById('plannerEditView').hidden = true;
-  }
-  function openScheduleEditor(id){
-    editingScheduleId = id;
-    document.getElementById('plannerListView').hidden = true;
-    document.getElementById('plannerEditView').hidden = false;
-    renderPlannerEdit();
-  }
-  document.getElementById('plannerBackBtn').addEventListener('click', showPlannerListView);
-
-  function renderPlannerEdit(){
-    const schedule = schedules.find(s => s.id === editingScheduleId);
-    if(!schedule){ showPlannerListView(); return; }
-    const nameInput = document.getElementById('scheduleNameInput');
-    if(document.activeElement !== nameInput) nameInput.value = schedule.name; // don't clobber while typing
-    document.getElementById('plannerDefaultBadge').hidden = currentSettings.defaultScheduleId !== schedule.id;
-
-    const daysEl = document.getElementById('plannerDays');
-    daysEl.innerHTML = DAY_KEYS.map(day => {
-      const partsHtml = DAYPART_KEYS.map(part => {
-        const items = (schedule.days && schedule.days[day] && schedule.days[day][part]) || [];
-        const chips = items.map((item, idx) => `
-          <span class="planner-chip${plannerItemIsGoal(item) ? ' is-goal' : ''}">${plannerItemIsGoal(item) ? '<span class="planner-chip-tag">Goal</span> ' : ''}${escapeHtml(plannerItemName(item))}${plannerItemTime(item) ? ' · ' + plannerItemTime(item) : ''}
-            <button class="chip-remove" data-day="${day}" data-part="${part}" data-idx="${idx}" title="Remove" type="button">✕</button>
-          </span>
-        `).join('');
-        return `
-          <div class="planner-daypart">
-            <div class="planner-daypart-label">${DAYPART_LABELS[part]}</div>
-            <div class="planner-chips">${chips}</div>
-            <button class="btn-pill-icon planner-add-btn" data-day="${day}" data-part="${part}" type="button">+ Add</button>
-          </div>
-        `;
-      }).join('');
-      return `<div class="planner-day-block"><div class="planner-day-title">${DAY_LABELS[day]}</div>${partsHtml}</div>`;
-    }).join('');
-  }
-
-  document.getElementById('scheduleNameInput').addEventListener('blur', async (e)=>{
-    if(!currentUid) return;
-    const schedule = schedules.find(s => s.id === editingScheduleId);
-    if(!schedule) return;
-    const newName = e.target.value.trim();
-    if(!newName || newName === schedule.name){ e.target.value = schedule.name; return; }
-    try{ await schedulesCol(currentUid).doc(schedule.id).update({ name: newName }); }
-    catch(err){ console.error('rename schedule failed', err); alert('Rename failed — see console.'); e.target.value = schedule.name; }
-  });
-
-  document.getElementById('plannerDays').addEventListener('click', (e)=>{
-    const addBtn = e.target.closest('.planner-add-btn');
-    const removeBtn = e.target.closest('.chip-remove');
-    if(addBtn) openAssignModal(addBtn.dataset.day, addBtn.dataset.part);
-    else if(removeBtn) removeAssignment(removeBtn.dataset.day, removeBtn.dataset.part, parseInt(removeBtn.dataset.idx, 10));
-  });
-
-  async function removeAssignment(day, part, idx){
-    if(!currentUid) return;
-    const schedule = schedules.find(s => s.id === editingScheduleId);
-    if(!schedule) return;
-    const days = cloneDays(schedule.days);
-    days[day][part].splice(idx, 1);
-    try{ await schedulesCol(currentUid).doc(schedule.id).update({ days }); }
-    catch(err){ console.error('remove assignment failed', err); alert('Could not remove — see console.'); }
-  }
-
-  // ---- add-assignment modal: reused for every day-part rather than 21 inline forms ----
-  const assignModalEl = document.getElementById('assignModal');
-  const assignModalDayPartEl = document.getElementById('assignModalDayPart');
-  const assignActivityEl = document.getElementById('assignActivityId');
-  const assignMinutesEl = document.getElementById('assignMinutes');
-  const assignErrorEl = document.getElementById('assignFormError');
-  let assignTargetDay = null, assignTargetPart = null;
-
-  function setAssignError(msg){
-    if(msg){ assignErrorEl.textContent = msg; assignErrorEl.hidden = false; }
-    else { assignErrorEl.hidden = true; assignErrorEl.textContent = ''; }
-  }
-
-  let assignKind = 'activity';
-  function setAssignKind(kind){
-    assignKind = kind;
-    document.getElementById('assignKindActivityBtn').classList.toggle('is-active', kind === 'activity');
-    document.getElementById('assignKindGoalBtn').classList.toggle('is-active', kind === 'goal');
-    document.getElementById('assignSelectLabel').textContent = kind === 'goal' ? 'Goal' : 'Activity';
-    if(kind === 'goal'){
-      assignActivityEl.innerHTML = sortedGoals().map(g => `<option value="${g.id}">${escapeHtml(g.name)}</option>`).join('');
-    } else {
-      populateActivitySelect(assignActivityEl);
-    }
-    setAssignError(null);
-  }
-  document.getElementById('assignKindActivityBtn').addEventListener('click', ()=> setAssignKind('activity'));
-  document.getElementById('assignKindGoalBtn').addEventListener('click', ()=> setAssignKind('goal'));
-
-  function openAssignModal(day, part){
-    assignTargetDay = day; assignTargetPart = part;
-    assignModalDayPartEl.textContent = `${DAY_LABELS[day]} · ${DAYPART_LABELS[part]}`;
-    setAssignKind('activity');
-    assignMinutesEl.value = '';
-    setAssignError(null);
-    assignModalEl.hidden = false;
-  }
-  function closeAssignModal(){ assignModalEl.hidden = true; }
-  document.getElementById('assignCancelBtn').addEventListener('click', closeAssignModal);
-
-  document.getElementById('assignSaveBtn').addEventListener('click', async ()=>{
-    if(!currentUid) return;
-    const schedule = schedules.find(s => s.id === editingScheduleId);
-    if(!schedule) return;
-    const chosenId = assignActivityEl.value;
-    if(!chosenId){ setAssignError(assignKind === 'goal' ? 'Add a goal first.' : 'Add an activity first.'); return; }
-    // Time is optional: blank saves a plain note with no time at all.
-    const raw = assignMinutesEl.value.trim();
-    const item = assignKind === 'goal' ? { goalId: chosenId } : { activityId: chosenId };
-    if(assignMinutesEl.validity.badInput){ setAssignError('That isn’t a number. Enter minutes, or leave it blank.'); return; }
-    if(raw !== ''){
-      const minutes = Number(raw);
-      if(!Number.isInteger(minutes) || minutes <= 0){ setAssignError('Enter a whole number of minutes above zero, or leave it blank.'); return; }
-      item.minutes = minutes;
-    }
-    const days = cloneDays(schedule.days);
-    days[assignTargetDay][assignTargetPart].push(item);
-    try{
-      await schedulesCol(currentUid).doc(schedule.id).update({ days });
-      closeAssignModal();
-    }catch(err){
-      console.error('add assignment failed', err);
-      setAssignError('Save failed — see console.');
-    }
-  });
-
-  // ---- schedule list: create / duplicate / delete ----
-  const newScheduleFormEl = document.getElementById('newScheduleForm');
-  const newScheduleNameEl = document.getElementById('newScheduleName');
-  const newScheduleErrorEl = document.getElementById('newScheduleError');
-
-  function setNewScheduleError(msg){
-    if(msg){ newScheduleErrorEl.textContent = msg; newScheduleErrorEl.hidden = false; }
-    else { newScheduleErrorEl.hidden = true; newScheduleErrorEl.textContent = ''; }
-  }
-
-  document.getElementById('addScheduleBtn').addEventListener('click', ()=>{
-    newScheduleNameEl.value = '';
-    setNewScheduleError(null);
-    newScheduleFormEl.hidden = false;
-    newScheduleNameEl.focus();
-  });
-  document.getElementById('newScheduleCancelBtn').addEventListener('click', ()=>{ newScheduleFormEl.hidden = true; });
-
-  newScheduleFormEl.addEventListener('submit', async (e)=>{
-    e.preventDefault();
-    if(!currentUid) return;
-    const name = newScheduleNameEl.value.trim();
-    if(!name){ setNewScheduleError('Name is required.'); return; }
-    const saveBtn = document.getElementById('newScheduleSaveBtn');
-    saveBtn.disabled = true;
-    try{
-      const ref = await schedulesCol(currentUid).add({
-        name, days: emptyScheduleDays(), createdAt: firebase.firestore.FieldValue.serverTimestamp(),
-      });
-      newScheduleFormEl.hidden = true;
-      openScheduleEditor(ref.id);
-    }catch(err){
-      console.error('create schedule failed', err);
-      setNewScheduleError('Save failed — see console.');
-    }finally{
-      saveBtn.disabled = false;
-    }
-  });
-
-  async function duplicateSchedule(id){
-    if(!currentUid) return;
-    const schedule = schedules.find(s => s.id === id);
-    if(!schedule) return;
-    try{
-      await schedulesCol(currentUid).add({
-        name: `${schedule.name} (copy)`,
-        days: cloneDays(schedule.days),
-        createdAt: firebase.firestore.FieldValue.serverTimestamp(),
-      });
-    }catch(err){
-      console.error('duplicate schedule failed', err);
-      alert('Duplicate failed — see console.');
-    }
-  }
-
-  async function deleteSchedule(id){
-    if(!currentUid) return;
-    const schedule = schedules.find(s => s.id === id);
-    if(!schedule) return;
-    const ok = confirm(`Delete "${schedule.name}"? This can't be undone.`);
-    if(!ok) return;
-    try{
-      await schedulesCol(currentUid).doc(id).delete();
-      if(currentSettings.defaultScheduleId === id){
-        await settingsDoc(currentUid).set({ defaultScheduleId: null }, { merge: true });
-      }
-      if(editingScheduleId === id) showPlannerListView();
-    }catch(err){
-      console.error('delete schedule failed', err);
-      alert('Delete failed — see console.');
-    }
   }
 
   // ---------- PAGE: LOG TIME ----------
@@ -2175,6 +1993,7 @@
 
     timerElapsedEl.textContent = fmtHMS(activeMs);
     renderTimerGoalLines(activeMs);
+    if(currentPage === 'planner') renderPlanner();
     if(paused){
       timerPausedLineEl.textContent = `Paused for ${fmtElapsed(now - (activeTimer.pausedAt ?? now))}`;
     }
@@ -2584,7 +2403,7 @@
     } else if(page === 'history'){
       renderHistoryPage();
     } else if(page === 'planner'){
-      showPlannerListView();
+      renderPlanner();
     }
   }
 
@@ -2667,7 +2486,7 @@
       schedules = [];
       goals = [];
       vacations = [];
-      editingScheduleId = null;
+      lastPlannerHtml = '';
       currentSettings = {};
       if(unsubscribeActivities){ unsubscribeActivities(); unsubscribeActivities = null; }
       if(unsubscribeTimeEntries){ unsubscribeTimeEntries(); unsubscribeTimeEntries = null; }
@@ -2686,7 +2505,6 @@
       closeGoalForm();
       closeVacationForm();
       hideToast();
-      closeAssignModal();
       closeStopModal();
       closeHistoryDetail();
       releaseKeepAwake();

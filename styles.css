@@ -536,80 +536,6 @@ header{
 .home-activity-item.sortable-ghost{ opacity: 0.35; }
 .home-activity-item.sortable-drag{ box-shadow: 0 10px 28px rgba(0,0,0,0.45); }
 
-/* PLANNER PAGE */
-.planner-name-label{ margin: 16px 0 20px; }
-.planner-day-block{
-  background: var(--surface);
-  border: 1px solid var(--border);
-  border-radius: 12px;
-  padding: 14px;
-  margin-bottom: 10px;
-}
-.planner-day-title{
-  font-family:'Fraunces', serif;
-  font-size: 15px;
-  font-weight:600;
-  margin-bottom: 10px;
-}
-.planner-daypart{ margin-bottom: 10px; }
-.planner-daypart:last-child{ margin-bottom: 0; }
-.planner-daypart-label{
-  font-size: 11px;
-  font-weight:600;
-  text-transform: uppercase;
-  letter-spacing: 0.04em;
-  color: var(--text-faint);
-  margin-bottom: 6px;
-}
-.planner-chips{ display:flex; flex-wrap:wrap; gap: 6px; margin-bottom: 6px; }
-.planner-chip{
-  display:flex;
-  align-items:center;
-  gap: 6px;
-  background: var(--surface-2);
-  border: 1px solid var(--border);
-  border-radius: 999px;
-  padding: 5px 6px 5px 12px;
-  font-size: 12.5px;
-}
-.chip-remove{
-  display:flex;
-  align-items:center;
-  justify-content:center;
-  width: 18px;
-  height: 18px;
-  background: transparent;
-  border:none;
-  color: var(--text-faint);
-  font-size: 11px;
-  cursor:pointer;
-  border-radius: 999px;
-}
-.chip-remove:active{ background: var(--coral-dim); color: var(--coral); }
-.planner-add-btn{ padding: 5px 12px; font-size: 12px; }
-.schedule-item{
-  display:flex;
-  justify-content:space-between;
-  align-items:center;
-  background: var(--surface);
-  border: 1px solid var(--border);
-  border-radius: 12px;
-  padding: 12px 14px;
-  margin-bottom: 8px;
-}
-.schedule-item .name{ font-size: 15px; font-weight:600; }
-.schedule-default-label{ font-size: 11.5px; color: var(--amber); margin-top: 2px; }
-.favorite-schedule-btn{ color: var(--text-faint); }
-.favorite-schedule-btn.is-favorite{ color: var(--amber); border-color: var(--amber); }
-.planner-default-badge{
-  margin-top: 14px;
-  font-size: 12.5px;
-  color: var(--amber);
-  background: var(--amber-dim);
-  border-radius: 8px;
-  padding: 8px 10px;
-}
-
 /* HOME PAGE: THIS WEEK'S PLAN (read-only) */
 .home-plan-day{
   background: var(--surface);
@@ -821,10 +747,6 @@ header{
 .detail-foot{ margin-top: 12px; font-size: 13.5px; color: var(--text-dim); line-height: 1.6; }
 .detail-foot strong{ color: var(--text); }
 
-/* PLANNER: GOAL ITEMS */
-.planner-chip.is-goal{ border-color: var(--sage); }
-.planner-chip-tag{ font-size: 10px; font-weight:700; text-transform: uppercase; letter-spacing: 0.04em; color: var(--sage); }
-
 /* HOME: COMPACT GOAL CARDS + WHOLE-WEEK PLAN */
 .goal-card{ padding: 10px 12px; margin-bottom: 8px; }
 .strip-cell{ padding: 3px 0; }
@@ -867,3 +789,61 @@ header{
 .plan-day-total{ font-size: 13px; font-weight:500; color: var(--text-dim); }
 .plan-day-body{ margin-top: 4px; padding-left: 20px; }
 .home-plan-day.is-past .plan-day-total{ color: var(--text); }
+
+/* PLANNER: THE WEEK */
+.wk-range{ font-size: 16px; font-weight:600; color: var(--text-dim); margin: 2px 0 14px; }
+.wk-grid{ display:flex; flex-direction:column; gap: 8px; }
+.wk-day{
+  background: var(--surface);
+  border: 1px solid var(--border);
+  border-radius: 12px;
+  padding: 10px;
+  min-width: 0;
+}
+.wk-day.is-today{ border-color: var(--sage); }
+.wk-day-head{ font-family:'Inter', sans-serif; font-size: 13.5px; font-weight:600; margin: 0; }
+.wk-goals{ list-style:none; margin: 0; padding: 0; display:flex; flex-direction:column; gap: 5px; }
+.wk-goals:not(:empty){ margin-top: 8px; }
+.wk-goal{
+  display:flex;
+  align-items:center;
+  gap: 8px;
+  min-height: 38px;
+  padding: 6px 10px 6px 4px;
+  border-radius: 8px;
+  border: 1px solid var(--border);
+  background: var(--surface-2);
+  font-size: 13.5px;
+}
+.wk-goal.no-handle{ padding-left: 10px; }
+.wk-goal .drag-handle{ width: 24px; height: 24px; flex:none; }
+.wk-goal-name{ flex:1; min-width:0; font-weight:500; overflow-wrap:anywhere; }
+.wk-goal-value{ font-size: 12.5px; white-space:nowrap; }
+.wk-mark{ font-weight:700; margin-right: 5px; }
+.wk-goal.is-met{ background: var(--sage-dim); }
+.wk-goal.is-met .wk-mark{ color: var(--sage); }
+.wk-goal.is-missed{ background: var(--coral-dim); }
+.wk-goal.is-missed .wk-mark{ color: var(--coral); }
+.wk-goal.is-vacation{ background: var(--blue-dim); }
+.wk-goal.is-vacation .wk-goal-value{ color: var(--blue); }
+.wk-goal.is-future .wk-goal-value{ color: var(--text-dim); }
+.wk-goal.sortable-chosen{ border-color: var(--sage); }
+.wk-goal.sortable-ghost{ opacity: 0.35; }
+.sr-only{ position:absolute; width:1px; height:1px; overflow:hidden; clip: rect(0 0 0 0); white-space:nowrap; }
+
+/* Wide windows: the seven days side by side, broader than the rest of the app. */
+@media (min-width: 900px){
+  .wk-grid{
+    --wk-width: min(1160px, calc(100vw - 36px));
+    width: var(--wk-width);
+    margin-left: calc((100% - var(--wk-width)) / 2);
+    display:grid;
+    grid-template-columns: repeat(7, minmax(0, 1fr));
+  }
+  .wk-day{ padding: 8px; }
+  .wk-day-head .home-plan-today-tag{ display:inline-block; margin-left: 4px; }
+  .wk-goal{ flex-wrap:wrap; gap: 2px 6px; padding: 6px 8px; align-content:center; }
+  .wk-goal:not(.no-handle){ padding-left: 3px; }
+  .wk-goal-value{ flex-basis:100%; white-space:normal; }
+  .wk-goal:not(.no-handle) .wk-goal-value{ padding-left: 30px; }
+}
