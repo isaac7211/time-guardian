@@ -464,6 +464,9 @@ header{
 .btn-danger-ghost{ color: var(--coral) !important; }
 .btn-danger-ghost:active{ background: var(--coral-dim) !important; }
 
+/* Measures the iPhone status bar, which the page scrolls underneath. */
+.safe-top-probe{ position:fixed; top:0; left:0; width:0; height: env(safe-area-inset-top); visibility:hidden; pointer-events:none; }
+
 .keep-awake-status{
   text-align:center;
   font-size:11px;

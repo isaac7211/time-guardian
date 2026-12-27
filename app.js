@@ -398,12 +398,37 @@
     initSortable('homeActivities', list, activitiesCol);
   }
 
+  // A Timer tap on Home scrolls up to the new running clock, once it has
+  // actually started (see setActiveTimer). Only the tap that started it does
+  // this: not pause, resume, stop, a page load, or a timer started elsewhere.
+  let scrollForStart = null;   // startTime of the timer just started here
+
+  // How far down the iPhone's status bar reaches (0 elsewhere).
+  function statusBarHeight(){
+    const probe = document.createElement('div');
+    probe.className = 'safe-top-probe';
+    document.body.appendChild(probe);
+    const height = probe.offsetHeight;
+    probe.remove();
+    return height;
+  }
+  function scrollTimerIntoView(){
+    if(currentPage !== 'home') return;
+    const card = timerBannerEl.getBoundingClientRect();
+    if(card.top >= statusBarHeight() && card.bottom <= window.innerHeight) return;
+    const reduceMotion = matchMedia('(prefers-reduced-motion: reduce)').matches;
+    window.scrollTo({ top: 0, behavior: reduceMotion ? 'auto' : 'smooth' });
+  }
+
   async function onTimerButtonClick(e){
     const btn = e.target.closest('.timer-row-btn');
     if(!btn || btn.disabled || !currentUid || activeTimer) return;
+    const timer = newTimerDoc(btn.dataset.id);
+    scrollForStart = timer.startTime;
     try{
-      await metaDoc(currentUid, 'activeTimer').set(newTimerDoc(btn.dataset.id));
+      await metaDoc(currentUid, 'activeTimer').set(timer);
     }catch(err){
+      scrollForStart = null;
       console.error('start timer failed', err);
       alert('Could not start timer — see console.');
     }
@@ -2582,6 +2607,10 @@
     activeTimer = next;
     renderTimerBanner();
     renderHomeActivities(); renderHomeGoals(); // per-row Timer buttons enable/disable with activeTimer
+    if(next && next.startTime === scrollForStart){
+      scrollForStart = null;
+      requestAnimationFrame(scrollTimerIntoView);   // after the page has its new layout
+    }
   }
   function applyTimerSnapshot(snap){
     setActiveTimer(snap.exists ? snap.data() : null);
