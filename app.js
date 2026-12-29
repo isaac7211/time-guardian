@@ -878,9 +878,6 @@
     return `<div class="goal-vacation-note">🌴 ${text}</div>`;
   }
 
-  // Which goal cards have their activity list open (kept across re-renders).
-  const expandedGoalCards = new Set();
-
   // Mon–Sun strip for one daily goal. A filled box is a working day, an empty
   // one is a day off (or before the goal existed); today has a green outline.
   // Past days show ✓ or ✗, vacation days say so.
@@ -939,27 +936,16 @@
       progress += vacationNoteHtml(g, r);
 
       const acts = goalActivities(g);
-      const open = expandedGoalCards.has(g.id);
-      const actsHtml = acts.length ? `
-        <button class="goal-toggle" type="button" data-id="${g.id}" aria-expanded="${open}">${open ? '▾' : '▸'} Activities · ${acts.length}</button>
-        ${open ? `<div class="goal-activity-list">${acts.map(a => `
+      const actsHtml = acts.length ? `<div class="goal-activity-list">${acts.map(a => `
           <div class="goal-activity-row">
             <span class="goal-activity-name">${escapeHtml(a.name)}</span>
             <button class="btn-pill-icon timer-row-btn" data-id="${a.id}" type="button"${activeTimer ? ' disabled' : ''}>▶ Timer</button>
-          </div>`).join('')}</div>` : ''}` : '';
+          </div>`).join('')}</div>` : '';
       return `<div class="goal-card" data-id="${g.id}"><div class="goal-card-head"><div class="goal-card-name">${escapeHtml(g.name)}</div><div class="drag-handle" title="Drag to reorder">⠿</div></div>${progress}${actsHtml}</div>`;
     }).join('');
     initSortable('homeGoals', box, goalsCol);
     renderPlanner();
   }
-
-  document.getElementById('homeGoals').addEventListener('click', e => {
-    const toggle = e.target.closest('.goal-toggle');
-    if(!toggle) return;
-    const id = toggle.dataset.id;
-    if(expandedGoalCards.has(id)) expandedGoalCards.delete(id); else expandedGoalCards.add(id);
-    renderHomeGoals();
-  });
 
   function renderGoalsPage(){
     if(deferIfDragging()) return;
