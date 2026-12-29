@@ -905,6 +905,7 @@
   }
 
   function renderHomeGoals(){
+    updateGoalsDoneLine();
     if(deferIfDragging()) return;
     const box = document.getElementById('homeGoals');
     if(!box) return;
@@ -947,6 +948,105 @@
     renderPlanner();
   }
 
+  // ---------- HOME: today's goals done, under the date ----------
+  // Counts daily goals that are on today (a working day, not on vacation). One
+  // is done once saved time plus any running session reaches today's target.
+  // The line and its green are worked out fresh each time, so a deleted entry
+  // or a new goal changes them back.
+  const homeDayEl = document.getElementById('homeDay');
+  const homeDateEl = document.getElementById('homeDate');
+  const homeDoneLineEl = document.getElementById('homeDoneLine');
+  // Nothing shows until each of these has arrived from the server, so a
+  // half-loaded screen can't look like a goal was just finished.
+  const todayDataIn = { goals: false, entries: false, vacations: false, timer: false };
+  let goalsDoneSeen = null;     // the count as it was last seen on Home
+  let glowDue = false;          // waiting until the date is on screen
+  let stoppedSession = null;    // a timer stopped here, not yet judged for a glow
+  let glowOnHold = false;       // while catching up after being in the background
+  let glowSessionStart = null;  // the timer that was running when it glowed
+  let glowStartedAt = 0;
+  let glowEndHandle = null;
+
+  function todayGoalTally(withRunning = true){
+    let total = 0, done = 0;
+    goals.forEach(g => {
+      if(g.type !== 'daily') return;
+      const t = scoreGoalForWeek(g, periodBounds.weekStart, periodEntries).days.find(d => d.date === periodBounds.today);
+      if(!t || !t.scored) return;
+      total++;
+      // A session being stopped can show up as a saved entry a moment before
+      // the timer clears; don't count it twice.
+      const saved = activeTimer && periodEntries.some(e => e.sessionStart === activeTimer.startTime);
+      const runningMs = withRunning && !saved ? runningMsForGoal(g, t.date) : 0;
+      if(t.minutes * 60000 + runningMs >= g.targetMinutes * 60000) done++;
+    });
+    return { total, done, allDone: total > 0 && done === total };
+  }
+
+  // A soft glow around the date. `restart` replays one already under way.
+  function playDayGlow(restart){
+    if(!restart && Date.now() - glowStartedAt < 2000) return;
+    glowStartedAt = Date.now();
+    homeDayEl.classList.remove('is-glowing');
+    void homeDayEl.offsetWidth;   // so the animation starts over
+    homeDayEl.classList.add('is-glowing');
+    // Cleared afterwards, or showing the page again would replay it.
+    clearTimeout(glowEndHandle);
+    glowEndHandle = setTimeout(()=> homeDayEl.classList.remove('is-glowing'), 2000);
+  }
+
+  function updateGoalsDoneLine(){
+    const ready = Object.values(todayDataIn).every(Boolean);
+    const tally = ready ? todayGoalTally() : null;
+    const show = !!tally && tally.total > 0;
+    homeDoneLineEl.hidden = !show;
+    homeDayEl.classList.toggle('is-done', show && tally.allDone);
+    if(!ready) return;
+    if(show) homeDoneLineEl.textContent = tally.allDone
+      ? '✓ All done for today'
+      : `${tally.done} of ${tally.total} goal${tally.total === 1 ? '' : 's'} done today`;
+
+    // The glow waits until the date can be seen: not while the app is in the
+    // background, on another page, or behind the "Stop timer?" pop-up.
+    if(document.hidden || glowOnHold || currentPage !== 'home' || !document.getElementById('stopTimerModal').hidden) return;
+    // After a stop, wait until the saved entry is in and the timer is gone,
+    // so the judgement is on what was actually saved.
+    const stopped = stoppedSession;
+    if(stopped && msToDateStr(stopped.start) === periodBounds.today){
+      if(activeTimer?.startTime === stopped.start || !periodEntries.some(e => e.sessionStart === stopped.start)) return;
+      // Glow again if this session is what finished the goals, or if the glow
+      // showed while it was running, and they're all still done.
+      if((stopped.neededIt || glowSessionStart === stopped.start) && tally.allDone) glowDue = true;
+    }
+    stoppedSession = null;
+    const seen = goalsDoneSeen;
+    // Glow when a goal being finished completes the set (not when an
+    // unfinished goal is merely removed, and not on opening the app).
+    if(seen && seen.date === periodBounds.today && !seen.allDone && tally.allDone && tally.done > seen.done) glowDue = true;
+    goalsDoneSeen = { date: periodBounds.today, done: tally.done, allDone: tally.allDone };
+    if(!glowDue) return;
+    glowDue = false;
+    if(!tally.allDone) return;
+    if(activeTimer) glowSessionStart = activeTimer.startTime;
+    playDayGlow(false);
+  }
+
+  function noteSessionBeforeStop(){
+    stoppedSession = { start: activeTimer.startTime, neededIt: !todayGoalTally(false).allDone };
+  }
+
+  homeDateEl.addEventListener('click', ()=>{
+    if(!homeDoneLineEl.hidden && homeDayEl.classList.contains('is-done')) playDayGlow(true);
+  });
+  // Coming back to the app, check the timer with the server first: one stopped
+  // on another device would otherwise look like hours of tracked time.
+  document.addEventListener('visibilitychange', ()=>{
+    if(document.hidden){ glowOnHold = true; return; }
+    const resume = ()=>{ glowOnHold = false; updateGoalsDoneLine(); };
+    setTimeout(resume, 4000);
+    refreshTimerFromServer().finally(resume);
+  });
+
   function renderGoalsPage(){
     if(deferIfDragging()) return;
     const list = document.getElementById('goalList');
@@ -983,7 +1083,7 @@
     unsubscribeGoals = goalsCol(uid).orderBy('createdAt').onSnapshot({ includeMetadataChanges: true },
       snap => {
         goals = snap.docs.map(d => ({ id: d.id, ...d.data() }));
-        if(!snap.metadata.fromCache) goalsFromServer = true;
+        if(!snap.metadata.fromCache) goalsFromServer = todayDataIn.goals = true;
         syncGoalHistory();
         renderGoalsPage();
         renderHomeGoals();
@@ -1190,8 +1290,9 @@
 
   function startVacationsListener(uid){
     if(unsubscribeVacations) unsubscribeVacations();
-    unsubscribeVacations = vacationsCol(uid).onSnapshot(
+    unsubscribeVacations = vacationsCol(uid).onSnapshot({ includeMetadataChanges: true },
       snap => {
+        if(!snap.metadata.fromCache) todayDataIn.vacations = true;
         vacations = snap.docs.map(d => ({ id: d.id, ...d.data() }));
         renderVacationList();
         renderHomeGoals();
@@ -1977,8 +2078,9 @@
     if(unsubscribePeriodEntries) unsubscribePeriodEntries();
     periodBounds = computePeriodBounds();
     renderHomeHeader();
-    unsubscribePeriodEntries = timeEntriesCol(uid).where('date', '>=', periodBounds.weekStart).onSnapshot(
+    unsubscribePeriodEntries = timeEntriesCol(uid).where('date', '>=', periodBounds.weekStart).onSnapshot({ includeMetadataChanges: true },
       snap => {
+        if(!snap.metadata.fromCache) todayDataIn.entries = true;
         periodEntries = snap.docs.map(d => ({ id: d.id, ...d.data() }));
         renderHomeActivities(); renderHomeGoals();
       },
@@ -2550,6 +2652,7 @@
 
     timerElapsedEl.textContent = fmtHMS(activeMs);
     renderTimerGoalLines(activeMs);
+    updateGoalsDoneLine();
     if(currentPage === 'planner') renderPlanner();
     if(paused){
       timerPausedLineEl.textContent = `Paused for ${fmtElapsed(now - (activeTimer.pausedAt ?? now))}`;
@@ -2599,12 +2702,14 @@
     }
   }
   function applyTimerSnapshot(snap){
+    if(!snap.metadata.fromCache) todayDataIn.timer = true;
     setActiveTimer(snap.exists ? snap.data() : null);
+    updateGoalsDoneLine();
   }
 
   function startTimerListener(uid){
     if(unsubscribeTimer) unsubscribeTimer();
-    unsubscribeTimer = metaDoc(uid, 'activeTimer').onSnapshot(
+    unsubscribeTimer = metaDoc(uid, 'activeTimer').onSnapshot({ includeMetadataChanges: true },
       snap => applyTimerSnapshot(snap),
       err => console.error('timer listener failed', err)
     );
@@ -2658,7 +2763,11 @@
     showStopChoice();
     stopModalEl.hidden = false;
   }
-  function closeStopModal(){ stopModalEl.hidden = true; }
+  function closeStopModal(){
+    if(stopModalEl.hidden) return;
+    stopModalEl.hidden = true;
+    updateGoalsDoneLine();
+  }
 
   // Dismissing (X, tapping outside, Escape) only hides the pop-up — it never
   // touches the timer, so a running or paused timer carries on with no time
@@ -2688,6 +2797,7 @@
       endTime: msToHHMM(endMs),
       durationMinutes: Math.round(durationMs / 60000),
       source: 'timer',
+      sessionStart: startTime,
       createdAt: firebase.firestore.FieldValue.serverTimestamp(),
     });
     await metaDoc(currentUid, 'activeTimer').delete();
@@ -2697,9 +2807,12 @@
     if(!activeTimer) return;
     try{
       const now = Date.now();
+      noteSessionBeforeStop();
       await finalizeTimerEntry(now, timerActiveMs(activeTimer, now));
       closeStopModal();
+      updateGoalsDoneLine();
     }catch(err){
+      stoppedSession = null;
       console.error('stop (keep as-is) failed', err);
       alert('Could not save — see console.');
     }
@@ -2722,9 +2835,12 @@
     const durationMs = (endMs - activeTimer.startTime) - timerPausedMs(activeTimer);
     if(durationMs <= 0){ setStopEditEndError('That end time leaves no tracked time once pauses are removed.'); return; }
     try{
+      noteSessionBeforeStop();
       await finalizeTimerEntry(endMs, durationMs);
       closeStopModal();
+      updateGoalsDoneLine();
     }catch(err){
+      stoppedSession = null;
       console.error('stop (edit end) failed', err);
       setStopEditEndError('Save failed — see console.');
     }
@@ -2958,6 +3074,8 @@
     if(page === 'home') tryWakeLockWithoutGesture();   // keep the screen awake on home only
     else releaseKeepAwake();
     updateKeepAwakeIndicator();
+    if(page === 'home') updateGoalsDoneLine();
+    else homeDayEl.classList.remove('is-glowing');
     if(page === 'logtime'){
       resetLogTimeForm(pendingLogTimePreset);
       pendingLogTimePreset = null;
@@ -3048,6 +3166,10 @@
       goalHistory = {};
       goalsFromServer = false;
       goalHistoryFromServer = false;
+      Object.keys(todayDataIn).forEach(k => todayDataIn[k] = false);
+      goalsDoneSeen = null;
+      glowDue = false;
+      stoppedSession = null;
       vacations = [];
       commitments = [];
       plannerWeekStart = null;

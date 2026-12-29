@@ -11,7 +11,7 @@
 <link rel="preconnect" href="https://fonts.googleapis.com">
 <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
 <link href="https://fonts.googleapis.com/css2?family=Fraunces:opsz,wght@9..144,400;9..144,500;9..144,600&family=Inter:wght@400;500;600;700&display=swap" rel="stylesheet">
-<link rel="stylesheet" href="styles.css?v=51">
+<link rel="stylesheet" href="styles.css?v=52">
 </head>
 <body>
 <div id="app">
@@ -73,12 +73,15 @@
     <!-- PAGE: HOME -->
     <section id="page-home" class="page">
       <div class="home-header">
-        <div class="home-date" id="homeDate">—</div>
+        <div class="home-day" id="homeDay">
+          <div class="home-date" id="homeDate">—</div>
+          <div class="home-done-line" id="homeDoneLine" aria-live="polite" hidden></div>
+        </div>
       </div>
 
       <!-- Goals: today/week progress per goal (daily goals also show their
            Mon–Sun strip), with the assigned activities and their Timer
-           buttons folded away until you tap to expand. -->
+           buttons. -->
       <div class="section-block">
         <div class="home-goals-header">
           <h3 class="section-subtitle">Goals</h3>
@@ -364,6 +367,6 @@
 <script src="https://www.gstatic.com/firebasejs/10.14.1/firebase-auth-compat.js"></script>
 <script src="https://www.gstatic.com/firebasejs/10.14.1/firebase-firestore-compat.js"></script>
 <script src="https://cdn.jsdelivr.net/npm/sortablejs@1.15.2/Sortable.min.js"></script>
-<script src="app.js?v=51"></script>
+<script src="app.js?v=52"></script>
 </body>
 </html>

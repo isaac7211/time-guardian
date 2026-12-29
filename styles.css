@@ -182,7 +182,29 @@ header{
   font-family:'Fraunces', serif;
   font-size: 28px;
   font-weight:600;
+  cursor:pointer;
+  user-select:none;
+  -webkit-user-select:none;
+  -webkit-tap-highlight-color: transparent;
 }
+/* The date and "goals done" line; the box hugs them so the glow sits around
+   both. */
+.home-day{ position:relative; isolation:isolate; width: fit-content; }
+.home-done-line{ font-size: 17px; font-weight:500; color: var(--text-dim); margin-top: 2px; }
+.home-day.is-done .home-date, .home-day.is-done .home-done-line{ color: var(--sage); }
+.home-day::after{
+  content:'';
+  position:absolute;
+  z-index:-1;
+  inset: -8px -14px;
+  border-radius: 16px;
+  background: var(--sage-dim);
+  box-shadow: 0 0 28px 6px rgba(143,181,149,0.32);
+  opacity: 0;
+  pointer-events:none;
+}
+.home-day.is-glowing::after{ animation: day-glow 2s ease-in-out; }
+@keyframes day-glow{ 0%{ opacity:0; } 30%, 60%{ opacity:1; } 100%{ opacity:0; } }
 .section-title{
   font-family:'Fraunces', serif;
   font-size: 15px;
