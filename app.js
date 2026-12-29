@@ -964,8 +964,7 @@
   let stoppedSession = null;    // a timer stopped here, not yet judged for a glow
   let glowOnHold = false;       // while catching up after being in the background
   let glowSessionStart = null;  // the timer that was running when it glowed
-  let glowStartedAt = 0;
-  let glowEndHandle = null;
+  let glowAnimation = null;
 
   function todayGoalTally(withRunning = true){
     let total = 0, done = 0;
@@ -983,16 +982,24 @@
     return { total, done, allDone: total > 0 && done === total };
   }
 
-  // A soft glow around the date. `restart` replays one already under way.
-  function playDayGlow(restart){
-    if(!restart && Date.now() - glowStartedAt < 2000) return;
-    glowStartedAt = Date.now();
-    homeDayEl.classList.remove('is-glowing');
-    void homeDayEl.offsetWidth;   // so the animation starts over
-    homeDayEl.classList.add('is-glowing');
-    // Cleared afterwards, or showing the page again would replay it.
-    clearTimeout(glowEndHandle);
-    glowEndHandle = setTimeout(()=> homeDayEl.classList.remove('is-glowing'), 2000);
+  // The whole background glows soft green: in over half a second, held for two,
+  // out over two. It rises from whatever is showing now, so replaying one that
+  // is still on screen never blinks.
+  function playDayGlow(){
+    const page = document.documentElement;
+    const from = Number(getComputedStyle(page).getPropertyValue('--day-glow')) || 0;
+    stopDayGlow();
+    glowAnimation = page.animate([
+      { '--day-glow': from, easing: 'ease-in-out' },
+      { '--day-glow': 1, offset: 500 / 4500 },
+      { '--day-glow': 1, offset: 2500 / 4500, easing: 'ease-in-out' },
+      { '--day-glow': 0 }
+    ], { duration: 4500 });
+  }
+
+  function stopDayGlow(){
+    glowAnimation?.cancel();
+    glowAnimation = null;
   }
 
   function updateGoalsDoneLine(){
@@ -1028,7 +1035,7 @@
     glowDue = false;
     if(!tally.allDone) return;
     if(activeTimer) glowSessionStart = activeTimer.startTime;
-    playDayGlow(false);
+    playDayGlow();
   }
 
   function noteSessionBeforeStop(){
@@ -1036,7 +1043,7 @@
   }
 
   homeDateEl.addEventListener('click', ()=>{
-    if(!homeDoneLineEl.hidden && homeDayEl.classList.contains('is-done')) playDayGlow(true);
+    if(!homeDoneLineEl.hidden && homeDayEl.classList.contains('is-done')) playDayGlow();
   });
   // Coming back to the app, check the timer with the server first: one stopped
   // on another device would otherwise look like hours of tracked time.
@@ -3075,7 +3082,7 @@
     else releaseKeepAwake();
     updateKeepAwakeIndicator();
     if(page === 'home') updateGoalsDoneLine();
-    else homeDayEl.classList.remove('is-glowing');
+    else stopDayGlow();
     if(page === 'logtime'){
       resetLogTimeForm(pendingLogTimePreset);
       pendingLogTimePreset = null;

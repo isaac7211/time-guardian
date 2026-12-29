@@ -28,6 +28,7 @@ body{
   min-height: 100vh;
   display:flex;
   justify-content:center;
+  isolation: isolate;   /* keeps .day-glow in front of this background */
 }
 #app{
   width:100%;
@@ -187,24 +188,30 @@ header{
   -webkit-user-select:none;
   -webkit-tap-highlight-color: transparent;
 }
-/* The date and "goals done" line; the box hugs them so the glow sits around
-   both. */
-.home-day{ position:relative; isolation:isolate; width: fit-content; }
 .home-done-line{ font-size: 17px; font-weight:500; color: var(--text-dim); margin-top: 2px; }
 .home-day.is-done .home-date, .home-day.is-done .home-done-line{ color: var(--sage); }
-.home-day::after{
-  content:'';
-  position:absolute;
-  z-index:-1;
-  inset: -8px -14px;
-  border-radius: 16px;
-  background: var(--sage-dim);
-  box-shadow: 0 0 28px 6px rgba(143,181,149,0.32);
-  opacity: 0;
-  pointer-events:none;
+/* The "all done" glow: the whole screen's background turns soft green behind
+   everything. app.js fades --day-glow from 0 to 1 and back. It's fixed, so it
+   fills the screen however far down you are, and it reaches past the top and
+   bottom to cover the areas around the iPhone's status bar and home bar. */
+@property --day-glow{ syntax: '<number>'; inherits: true; initial-value: 0; }
+.day-glow{
+  position: fixed;
+  inset: -120px 0;
+  z-index: -1;
+  background: rgba(143,181,149,0.22);
+  opacity: var(--day-glow);
+  pointer-events: none;
 }
-.home-day.is-glowing::after{ animation: day-glow 2s ease-in-out; }
-@keyframes day-glow{ 0%{ opacity:0; } 30%, 60%{ opacity:1; } 100%{ opacity:0; } }
+/* The page's base color follows too. The gradient hides it, but iOS uses it
+   for the fade under the status bar, which would otherwise stay dark. */
+html, body{ background-color: color-mix(in srgb, rgb(143,181,149) calc(var(--day-glow) * 22%), var(--bg)); }
+/* Scrolled down, cards cover most of the screen, so they take a light wash of
+   the same green. An inset shadow sits under their text and buttons. */
+#page-home .goal-card:not(.sortable-drag),
+#page-home .home-activity-item:not(.sortable-drag){
+  box-shadow: inset 0 0 0 999px rgba(143,181,149, calc(var(--day-glow) * 0.09));
+}
 .section-title{
   font-family:'Fraunces', serif;
   font-size: 15px;
@@ -369,7 +376,8 @@ header{
   padding: 20px 16px 16px;
   margin-bottom: 22px;
   text-align: center;
-  box-shadow: 0 8px 24px rgba(0,0,0,0.35);
+  box-shadow: 0 8px 24px rgba(0,0,0,0.35),
+    inset 0 0 0 999px rgba(143,181,149, calc(var(--day-glow) * 0.09));   /* "all done" glow */
 }
 .timer-card-label{
   font-size: 14px;
